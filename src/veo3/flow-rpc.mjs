@@ -177,20 +177,36 @@ export function formatFlowError(status, responseBody, modelLabel = '', isVideo =
 }
 
 export function extractImageRows(payload) {
-  if (!Array.isArray(payload) || !Array.isArray(payload[0])) return [];
   const seen = new Set();
   const rows = [];
-  payload[0].forEach((entry, index) => {
-    if (!Array.isArray(entry) || !UUID_RE.test(String(entry[0] ?? ''))) return;
-    const mediaId = entry[0];
+  if (Array.isArray(payload) && Array.isArray(payload[0])) {
+    payload[0].forEach((entry, index) => {
+      if (!Array.isArray(entry) || !UUID_RE.test(String(entry[0] ?? ''))) return;
+      const mediaId = entry[0];
+      if (seen.has(mediaId)) return;
+      seen.add(mediaId);
+      const meta = entry[6];
+      const url = Array.isArray(meta) && Array.isArray(meta[0]) ? meta[0][13] : undefined;
+      rows.push({
+        index,
+        mediaId,
+        imageUrl: typeof url === 'string' && /^https?:\/\//.test(url) ? url : undefined,
+      });
+    });
+  }
+  if (rows.length > 0) return rows;
+
+  // Fallback for alternate image RPC response shapes (e.g. Z9cAtf / LcEY2c / cz8Z4b)
+  const { imageUrls } = extractMediaUrlsFromFlowPayload(payload);
+  const uuids = extractUuids(payload);
+  uuids.forEach((mediaId, index) => {
     if (seen.has(mediaId)) return;
     seen.add(mediaId);
-    const meta = entry[6];
-    const url = Array.isArray(meta) && Array.isArray(meta[0]) ? meta[0][13] : undefined;
+    const matchedUrl = imageUrls.find((u) => u.toLowerCase().includes(mediaId.toLowerCase()));
     rows.push({
       index,
       mediaId,
-      imageUrl: typeof url === 'string' && /^https?:\/\//.test(url) ? url : undefined,
+      imageUrl: matchedUrl || (uuids.length === 1 ? imageUrls[0] : undefined),
     });
   });
   return rows;

@@ -35,7 +35,8 @@ const FLOW_EDITOR = 'flow-base-prompt-box flow-rich-text-editor .ProseMirror[con
 const FLOW_SUBMIT_BTN = 'flow-base-prompt-box flow-generate-icon-button button[type="submit"]';
 const FLOW_MODEL_MENU_ITEMS = '[role="menu"].flow-model-picker-panel button[role="menuitem"], .cdk-overlay-pane [role="menu"] button[role="menuitem"], .cdk-overlay-pane [role="menu"] [role="menuitemradio"], .cdk-overlay-pane [role="listbox"] [role="option"]';
 const FLOW_OVERLAY_MENU_ITEMS = '.cdk-overlay-pane [role="menu"] button[role="menuitem"], .cdk-overlay-pane [role="menu"] [role="menuitemradio"], .cdk-overlay-pane [role="listbox"] [role="option"]';
-const VIDEO_SUBMIT_RPCS = ['eb1hJf', 'nprQif', 'MZZa6b', 'YhhmEf'];
+const IMAGE_SUBMIT_RPCS = ['ogiZ0b', 'Z9cAtf', 'LcEY2c', 'cz8Z4b'];
+const VIDEO_SUBMIT_RPCS = ['eb1hJf', 'nprQif', 'MZZa6b', 'YhhmEf', 'fZytfe', 'IJhj9c'];
 
 function normalizeLabel(text) {
   return String(text ?? '')
@@ -63,6 +64,106 @@ async function domClick(handle) {
     el.scrollIntoView({ block: 'center', inline: 'center' });
     el.click();
   });
+}
+
+async function ensureWindowNotMinimized(page) {
+  const cdp = await page.createCDPSession();
+  try {
+    const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
+    if (bounds?.windowState === 'minimized') {
+      await cdp.send('Browser.setWindowBounds', {
+        windowId,
+        bounds: { windowState: 'normal', left: -4200, top: 40, width: 1440, height: 960 },
+      });
+      await waitMs(250);
+    }
+  } catch {
+    // ignore if CDP window bounds unsupported
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+function isMatchingBatchRequest(req, targetRpcNames, flowProjectId) {
+  if (req.method() !== 'POST') return false;
+  try {
+    const u = new URL(req.url());
+    if (!isFlowDomain(u.toString()) || !u.pathname.endsWith(FLOW_BATCH_PATH)) return false;
+    const sourcePath = u.searchParams.get('source-path') || '';
+    if (flowProjectId && !sourcePath.includes(flowProjectId)) return false;
+    const rpcIds = (u.searchParams.get('rpcids') || '').split(',').map((s) => s.trim());
+    return targetRpcNames.some((r) => rpcIds.includes(r));
+  } catch {
+    return false;
+  }
+}
+
+async function readSubmitBtnCenter(submitBtn) {
+  return submitBtn.evaluate((el) => {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = el.getBoundingClientRect();
+    return {
+      x: Math.round(r.left + r.width / 2),
+      y: Math.round(r.top + r.height / 2),
+      width: r.width,
+      height: r.height,
+    };
+  });
+}
+
+async function trustedSubmitPrompt(page, submitBtn, targetRpcNames, flowProjectId, signal) {
+  checkAbort(signal);
+  let rect = await readSubmitBtnCenter(submitBtn);
+  if (rect.width === 0 || rect.height === 0) {
+    await ensureWindowNotMinimized(page);
+    rect = await readSubmitBtnCenter(submitBtn);
+  }
+  if (rect.width === 0 || rect.height === 0) {
+    throw new Error('Nút gửi prompt trên Google Flow không có kích thước hiển thị.');
+  }
+
+  let matchedRequest = false;
+  const onRequest = (req) => {
+    if (isMatchingBatchRequest(req, targetRpcNames, flowProjectId)) {
+      matchedRequest = true;
+    }
+  };
+  page.on('request', onRequest);
+
+  const hasSubmitted = async () => {
+    if (matchedRequest) return true;
+    return page
+      .evaluate((editorSel) => {
+        if (document.querySelector('flow-stop-icon-button')) return true;
+        const ed = document.querySelector(editorSel);
+        return Boolean(ed && (ed.textContent || '').trim().length === 0);
+      }, FLOW_EDITOR)
+      .catch(() => false);
+  };
+
+  try {
+    // Google Flow checks event.isTrusted in flow-base-prompt-box.submit(a);
+    // CDP Input.dispatchMouseEvent via page.mouse.click emits isTrusted === true
+    // without touching the user's physical OS mouse.
+    await page.mouse.click(rect.x, rect.y);
+
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline) {
+      checkAbort(signal);
+      if (await hasSubmitted()) return;
+      await waitMs(100, signal);
+    }
+
+    // Fallback: focus editor and send trusted Enter key via CDP
+    const editor = await page.$(FLOW_EDITOR).catch(() => null);
+    if (editor) {
+      await editor.evaluate((el) => el.focus()).catch(() => {});
+      await waitMs(80, signal);
+      await page.keyboard.press('Enter');
+    }
+  } finally {
+    page.off('request', onRequest);
+  }
 }
 
 async function waitForVisibleSelector(page, selector, timeoutMs = 15_000) {
@@ -1147,18 +1248,21 @@ export async function generateKeyframesForScene({
   fs.mkdirSync(outputDir, { recursive: true });
   const activeRefs = (referenceItems || []).filter((r) => r?.path && fs.existsSync(r.path));
 
-  const runAttempt = async (refsToAttach, isRetry) => {
+  const preferredModel = settings.imageModel || 'Nano Banana 3';
+
+  const runAttempt = async (refsToAttach, isRetry, overrideModel = null, retryReason = '') => {
+    const targetModel = overrideModel || preferredModel;
     onProgress?.({
       step: 'prepare',
       message: isRetry
-        ? `Cảnh ${scene.order}: Thử lại tạo ảnh (bỏ đính kèm Ảnh 2 do bộ lọc nhân vật, giữ Mascot Ảnh 3)...`
-        : `Cảnh ${scene.order}: Đang thiết lập chế độ Hình ảnh trên Google Flow...`,
+        ? `Cảnh ${scene.order}: ${retryReason || 'Thử lại tạo ảnh...'}`
+        : `Cảnh ${scene.order}: Đang thiết lập chế độ Hình ảnh (${targetModel}) trên Google Flow...`,
     });
     await resetFlowComposer(page, flowProjectId, signal);
     await configureFlowSettings(page, {
       kind: 'image',
       aspectRatio: settings.aspectRatio || '16:9',
-      imageModel: settings.imageModel || 'Nano Banana 3',
+      imageModel: targetModel,
       outputCount: settings.imageOutputCount || 2,
     });
     if (refsToAttach.length > 0) {
@@ -1168,12 +1272,20 @@ export async function generateKeyframesForScene({
     onProgress?.({ step: 'typing', message: `Cảnh ${scene.order}: Đang nhập prompt ảnh khung hình...` });
     await typePromptIntoEditor(page, scene.imagePrompt, signal);
     const submitBtn = await waitForVisibleSelector(page, `${FLOW_SUBMIT_BTN}:not([disabled])`, 15_000);
-    onProgress?.({ step: 'generating', message: `Cảnh ${scene.order}: Đang chờ Google Flow tạo ảnh...` });
-    return waitForFlowRpcResponse(page, flowProjectId, ['ogiZ0b'], () => domClick(submitBtn), signal, 240_000);
+    onProgress?.({ step: 'generating', message: `Cảnh ${scene.order}: Đang gửi lệnh & chờ Google Flow tạo ảnh...` });
+    return waitForFlowRpcResponse(
+      page,
+      flowProjectId,
+      IMAGE_SUBMIT_RPCS,
+      () => trustedSubmitPrompt(page, submitBtn, IMAGE_SUBMIT_RPCS, flowProjectId, signal),
+      signal,
+      240_000,
+    );
   };
 
   let rpcRes;
   let notice = null;
+  let activeModel = preferredModel;
   try {
     rpcRes = await runAttempt(activeRefs, false);
   } catch (err) {
@@ -1181,11 +1293,39 @@ export async function generateKeyframesForScene({
     if (activeRefs.some((r) => r.role === 'comic') && isPolicyImageRefError(err)) {
       notice = 'Google Flow từ chối đính kèm Ảnh 2 do bộ lọc nhân vật/bản quyền. Đã tự động giữ Ảnh 3 (Mascot) và mô tả chất liệu truyện tranh bằng prompt.';
       try {
-        rpcRes = await runAttempt(activeRefs.filter((r) => r.role !== 'comic'), true);
+        rpcRes = await runAttempt(
+          activeRefs.filter((r) => r.role !== 'comic'),
+          true,
+          null,
+          'Thử lại tạo ảnh (bỏ đính kèm Ảnh 2 do bộ lọc nhân vật, giữ Mascot Ảnh 3)...',
+        );
       } catch (err2) {
         if (err2 instanceof FlowRpcError) {
           throw Object.assign(
-            new Error(formatFlowError(err2.status, err2.responseBody, settings.imageModel, false)),
+            new Error(formatFlowError(err2.status, err2.responseBody, activeModel, false)),
+            { code: isAuthExpiredError(err2.status, err2.responseBody) ? 'need_login' : isQuotaError(err2.status, err2.responseBody) ? 'quota' : 'flow_error' },
+          );
+        }
+        throw err2;
+      }
+    } else if (
+      err instanceof FlowRpcError &&
+      isQuotaError(err.status, err.responseBody) &&
+      matchImageModelLabel(preferredModel) === 'Nano Banana Pro'
+    ) {
+      activeModel = 'Nano Banana 3';
+      notice = 'Model Nano Banana Pro hết tín dụng/hạn mức, đã tự động chuyển sang Nano Banana 3 (0 tín dụng).';
+      try {
+        rpcRes = await runAttempt(
+          activeRefs,
+          true,
+          'Nano Banana 3',
+          'Nano Banana Pro hết tín dụng, đang tự động thử lại bằng Nano Banana 3 (0 tín dụng)...',
+        );
+      } catch (err2) {
+        if (err2 instanceof FlowRpcError) {
+          throw Object.assign(
+            new Error(formatFlowError(err2.status, err2.responseBody, activeModel, false)),
             { code: isAuthExpiredError(err2.status, err2.responseBody) ? 'need_login' : isQuotaError(err2.status, err2.responseBody) ? 'quota' : 'flow_error' },
           );
         }
@@ -1193,7 +1333,7 @@ export async function generateKeyframesForScene({
       }
     } else if (err instanceof FlowRpcError) {
       throw Object.assign(
-        new Error(formatFlowError(err.status, err.responseBody, settings.imageModel, false)),
+        new Error(formatFlowError(err.status, err.responseBody, activeModel, false)),
         { code: isAuthExpiredError(err.status, err.responseBody) ? 'need_login' : isQuotaError(err.status, err.responseBody) ? 'quota' : 'flow_error' },
       );
     } else {
@@ -1201,7 +1341,7 @@ export async function generateKeyframesForScene({
     }
   }
 
-  const payload = rpcRes.calls.find((c) => c.rpcId === 'ogiZ0b')?.payload;
+  const payload = rpcRes.calls.find((c) => c.rpcId === rpcRes.rpcId)?.payload;
   const rows = extractImageRows(payload);
   if (rows.length === 0) throw new Error('Google Flow không trả về media ID ảnh khung hình.');
 
@@ -1320,7 +1460,14 @@ export async function submitVideoForScene({
 
   let rpcRes;
   try {
-    rpcRes = await waitForFlowRpcResponse(page, flowProjectId, VIDEO_SUBMIT_RPCS, () => domClick(submitBtn), signal, 180_000);
+    rpcRes = await waitForFlowRpcResponse(
+      page,
+      flowProjectId,
+      VIDEO_SUBMIT_RPCS,
+      () => trustedSubmitPrompt(page, submitBtn, VIDEO_SUBMIT_RPCS, flowProjectId, signal),
+      signal,
+      180_000,
+    );
   } catch (err) {
     if (err instanceof FlowRpcError) {
       throw Object.assign(

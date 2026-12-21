@@ -38,7 +38,7 @@ export function createDefaultSettings() {
     videoModelTier: 'lite_low_priority',
     clipDurationSec: 8,
     videoOutputCount: 4,
-    imageModel: 'Nano Banana Pro',
+    imageModel: 'Nano Banana 3',
     imageOutputCount: 2,
     accountId: '',
     attachComicRef: true,

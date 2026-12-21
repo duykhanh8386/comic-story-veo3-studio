@@ -578,7 +578,7 @@ export async function resetFlowComposer(page, flowProjectId, signal) {
   }
 }
 
-async function typePromptIntoEditor(page, promptText, signal) {
+export async function typePromptIntoEditor(page, promptText, signal) {
   checkAbort(signal);
   const editor = await waitForVisibleSelector(page, FLOW_EDITOR, 15_000);
   await editor.evaluate((el) => el.focus());
@@ -586,20 +586,56 @@ async function typePromptIntoEditor(page, promptText, signal) {
   await page.keyboard.press('KeyA');
   await page.keyboard.up('Control');
   await page.keyboard.press('Backspace');
-  await waitMs(100, signal);
+  await waitMs(80, signal);
 
-  const clean = String(promptText ?? '').replace(/\s+/g, ' ').trim();
-  await page.keyboard.insertText(clean);
-  await waitMs(200, signal);
-  const actual = await editor.evaluate((el) => el.textContent?.trim() || '');
-  if (!actual || actual.length < Math.min(10, clean.length)) {
-    await editor.evaluate((el, txt) => {
+  const leftover = await editor.evaluate((el) => el.textContent?.trim() || '').catch(() => '');
+  if (leftover) {
+    await editor.evaluate((el) => {
       el.focus();
       document.execCommand('selectAll', false);
-      document.execCommand('insertText', false, txt);
-    }, clean);
-    await waitMs(200, signal);
+      document.execCommand('delete', false);
+    });
+    await waitMs(80, signal);
   }
+
+  const clean = String(promptText ?? '').replace(/\s+/g, ' ').trim();
+  const minLen = Math.min(10, clean.length);
+  const isAccepted = async () =>
+    page
+      .evaluate(
+        ({ editorSel, submitSel, expectedMin }) => {
+          const el = document.querySelector(editorSel);
+          const text = el?.textContent?.trim() || '';
+          const submit = document.querySelector(submitSel);
+          const submitEnabled = Boolean(submit && !submit.disabled);
+          return { ok: text.length >= expectedMin && submitEnabled, len: text.length, submitEnabled };
+        },
+        { editorSel: FLOW_EDITOR, submitSel: FLOW_SUBMIT_BTN, expectedMin: minLen },
+      )
+      .catch(() => ({ ok: false, len: 0, submitEnabled: false }));
+
+  // Step A: Puppeteer native CDP Input.insertText wrapper
+  await page.keyboard.sendCharacter(clean);
+  await waitMs(180, signal);
+  if ((await isAccepted()).ok) return;
+
+  // Step B: In-page execCommand('insertText') fallback
+  await editor.evaluate((el, txt) => {
+    el.focus();
+    document.execCommand('selectAll', false);
+    document.execCommand('insertText', false, txt);
+  }, clean);
+  await waitMs(180, signal);
+  if ((await isAccepted()).ok) return;
+
+  // Step C: Character-by-character keyboard typing fallback
+  await editor.evaluate((el) => {
+    el.focus();
+    document.execCommand('selectAll', false);
+    document.execCommand('delete', false);
+  });
+  await page.keyboard.type(clean);
+  await waitMs(180, signal);
 }
 
 function isMaseqResponse(res, flowProjectId) {

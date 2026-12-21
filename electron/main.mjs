@@ -51,34 +51,49 @@ function ensureLiveNodeModulesJunction(liveDir) {
   }
 }
 
-function resolveBootServerModule(forceLive = false) {
+function resolveBootServerModule(forceLive = false, overrideRevDir = '') {
+  if (overrideRevDir) {
+    const revServer = path.join(overrideRevDir, 'src', 'server.mjs');
+    if (fs.existsSync(revServer)) {
+      ensureLiveNodeModulesJunction(overrideRevDir);
+      return revServer;
+    }
+  }
   if (app.isPackaged) {
     const liveDir = path.join(app.getPath('userData'), 'live-app');
-    const liveServer = path.join(liveDir, 'src', 'server.mjs');
     const liveInfo = readJsonIfExists(path.join(liveDir, 'version-info.json'));
     const bundledInfo = readJsonIfExists(path.join(APP_ROOT, 'version-info.json'));
 
+    if (liveInfo?.commitSha && bundledInfo?.commitSha && liveInfo.commitSha === bundledInfo.commitSha) {
+      return path.join(APP_ROOT, 'src', 'server.mjs');
+    }
+
+    const revRoot = liveInfo?.activeRevDir && fs.existsSync(path.join(liveInfo.activeRevDir, 'src', 'server.mjs'))
+      ? liveInfo.activeRevDir
+      : liveDir;
+    const liveServer = path.join(revRoot, 'src', 'server.mjs');
+
     const liveValid = fs.existsSync(liveServer) && Boolean(liveInfo?.commitSha);
-    const liveTime = Date.parse(liveInfo?.updatedAt || liveInfo?.commitDate || '') || 0;
-    const bundledTime = Date.parse(bundledInfo?.commitDate || bundledInfo?.builtAt || '') || 0;
+    const liveTime = Date.parse(liveInfo?.updatedAt || '') || 0;
+    const bundledTime = Date.parse(bundledInfo?.builtAt || bundledInfo?.commitDate || '') || 0;
     const shouldUseLive = liveValid && (forceLive || liveTime > bundledTime);
 
     if (shouldUseLive) {
-      ensureLiveNodeModulesJunction(liveDir);
+      ensureLiveNodeModulesJunction(revRoot);
       return liveServer;
     }
   }
   return path.join(APP_ROOT, 'src', 'server.mjs');
 }
 
-async function bootOrReloadServer({ forceLive = false } = {}) {
+async function bootOrReloadServer({ forceLive = false, overrideRevDir = '' } = {}) {
   const prevServer = webServer;
   const preferredPort = prevServer?.port || activePort;
   if (prevServer) {
     await prevServer.close().catch(() => {});
     webServer = null;
   }
-  const serverFile = resolveBootServerModule(forceLive);
+  const serverFile = resolveBootServerModule(forceLive, overrideRevDir);
   const modUrl = `${pathToFileURL(serverFile).href}?v=${Date.now()}`;
   const { startServer } = await import(modUrl);
   webServer = await startServer({ port: preferredPort });
@@ -125,8 +140,17 @@ app.whenReady().then(async () => {
       if (isRestartingServer) return;
       isRestartingServer = true;
       try {
+        if (!process.env.PORTABLE_EXECUTABLE_FILE) {
+          if (webServer) {
+            await webServer.close().catch(() => {});
+            webServer = null;
+          }
+          app.relaunch();
+          app.exit(0);
+          return;
+        }
         const useLive = Boolean(payload?.targetDir && payload.targetDir !== APP_ROOT);
-        const srv = await bootOrReloadServer({ forceLive: useLive });
+        const srv = await bootOrReloadServer({ forceLive: useLive, overrideRevDir: payload?.activeRevDir || '' });
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.loadURL(srv.origin);
         }

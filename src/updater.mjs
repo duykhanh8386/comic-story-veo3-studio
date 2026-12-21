@@ -274,6 +274,15 @@ export async function applyLatestUpdate() {
       copyEntry(path.join(extractedRoot, entry), path.join(targetDir, entry));
     }
 
+    let activeRevDir = '';
+    if (process.env.PORTABLE_EXECUTABLE_FILE) {
+      activeRevDir = path.join(targetDir, 'revs', `${remoteSha.slice(0, 7)}_${Date.now()}`);
+      fs.mkdirSync(activeRevDir, { recursive: true });
+      for (const entry of OVERLAY_ENTRIES) {
+        copyEntry(path.join(extractedRoot, entry), path.join(activeRevDir, entry));
+      }
+    }
+
     const newPkg = readJsonIfExists(path.join(targetDir, 'package.json')) || {};
     writeJsonNoBom(path.join(targetDir, 'version-info.json'), {
       version: newPkg.version || info.currentVersion,
@@ -281,12 +290,14 @@ export async function applyLatestUpdate() {
       commitMessage: info.remoteCommit.message,
       commitDate: info.remoteCommit.date,
       updatedAt,
+      ...(activeRevDir ? { activeRevDir } : {}),
     });
 
     return {
       ok: true,
       mode: 'bundle',
       targetDir,
+      activeRevDir,
       updatedTo: remoteSha,
       shortSha: remoteSha.slice(0, 7),
       version: newPkg.version || local.version,

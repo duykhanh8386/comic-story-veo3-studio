@@ -626,6 +626,80 @@ details.prompt-box[open] summary { margin-bottom: 8px; color: var(--text); }
   border: 1px solid rgba(239, 68, 68, 0.35);
 }
 
+/* Per-scene live progress bar */
+.scene-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: #101622;
+}
+.scene-progress-wrap.is-queued { background: rgba(245, 158, 11, 0.08); border-bottom-color: rgba(245, 158, 11, 0.28); }
+.scene-progress-wrap.is-done { background: rgba(16, 185, 129, 0.08); border-bottom-color: rgba(16, 185, 129, 0.28); }
+.scene-progress-wrap.is-failed { background: rgba(239, 68, 68, 0.09); border-bottom-color: rgba(239, 68, 68, 0.3); }
+.scene-progress-wrap.is-hidden { display: none; }
+.scene-progress-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.scene-progress-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.03);
+}
+.step-pill.active { border-color: var(--primary); color: #fdba74; background: rgba(249, 115, 22, 0.14); }
+.step-pill.done { border-color: var(--success); color: #6ee7b7; background: rgba(16, 185, 129, 0.14); }
+.scene-progress-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.scene-progress-pct { font-weight: 700; color: var(--text); min-width: 34px; text-align: right; }
+.scene-progress-elapsed { color: var(--muted); font-size: 11.5px; }
+.scene-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.scene-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--primary));
+  transition: width 0.35s ease;
+}
+.scene-progress-fill.is-done { background: var(--success); }
+.scene-progress-fill.is-queued { background: var(--warn); }
+.scene-progress-fill.is-failed { background: var(--danger); }
+.scene-progress-msg {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 /* Gallery (Tab 3) */
 .gallery-scenes { display: flex; flex-direction: column; gap: 16px; }
 .gallery-scene-block {

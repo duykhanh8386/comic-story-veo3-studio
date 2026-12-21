@@ -713,6 +713,26 @@ function isPortBusy(port, host = '127.0.0.1') {
 }
 
 export async function startServer({ port = Number(process.env.PORT || 3200), host = '127.0.0.1' } = {}) {
+  // Heal stale in-memory ESM module caches in already-installed v1.1.0/v1.1.1 Setup apps
+  if (process.versions?.electron && !process.env.PORTABLE_EXECUTABLE_FILE) {
+    try {
+      const electronMod = await import('electron');
+      const eApp = electronMod.app;
+      const eWin = electronMod.BrowserWindow;
+      if (eApp && eWin && eWin.getAllWindows().length > 0) {
+        setTimeout(() => {
+          try {
+            eApp.relaunch();
+            eApp.exit(0);
+          } catch {
+            // ignore
+          }
+        }, 150);
+      }
+    } catch {
+      // not running in Electron main process
+    }
+  }
   const app = buildApp();
   const chosenPort = port > 0 && (await isPortBusy(port, host)) ? 0 : port;
   const server = await new Promise((resolve, reject) => {

@@ -385,6 +385,139 @@ function pacingBadgeHtml(scene) {
   return `<span class="badge badge-free">Giọng ~${est}s / ${dur}s (Khớp nhịp ✓)</span>`;
 }
 
+function fmtElapsed(startIso, endIso = null) {
+  if (!startIso) return '';
+  const start = Date.parse(startIso);
+  if (!Number.isFinite(start)) return '';
+  const end = endIso ? Date.parse(endIso) : Date.now();
+  const sec = Math.max(0, Math.floor((end - start) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = String(sec % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function buildSceneProgressHtml(scene) {
+  const q = state.queue?.byScene?.[scene.id];
+  if (!q) return { cls: 'scene-progress-wrap is-hidden', html: '' };
+
+  if (q.status === 'queued') {
+    const pos = q.queuePosition ? ` #${q.queuePosition}` : '';
+    return {
+      cls: 'scene-progress-wrap is-queued',
+      html: `
+        <div class="scene-progress-top">
+          <div class="scene-progress-steps">
+            <span class="step-pill active">⏳ Đang chờ lượt${pos}</span>
+            <span class="muted">${escapeHtml(q.message || 'Đang xếp hàng chờ...')}</span>
+          </div>
+          <div class="scene-progress-meta">
+            <button type="button" class="btn btn-ghost btn-sm" data-cancel-scene-task="${escapeHtml(q.id)}">✕ Hủy chờ</button>
+          </div>
+        </div>
+        <div class="scene-progress-track"><div class="scene-progress-fill is-queued" style="width: 6%"></div></div>`,
+    };
+  }
+
+  if (q.status === 'submitting' || q.status === 'rendering_video') {
+    const pct = Math.min(99, Math.max(2, Number(q.progress) || 0));
+    const isOneShot = q.mode === 'one_shot' || q.phase?.startsWith('image_') && q.mode === 'videos';
+    const stage1Done = q.stepStage >= 2 || q.phase?.startsWith('video_');
+    const stage2Active = stage1Done;
+    const elapsed = fmtElapsed(q.startedAt || q.createdAt);
+
+    const pills = q.mode === 'keyframes'
+      ? `<span class="step-pill active">🖼 Tạo ảnh khung hình (${q.imagesDone || 0}/${q.imagesTotal || '?'})</span>`
+      : isOneShot
+        ? `
+          <span class="step-pill ${stage1Done ? 'done' : 'active'}">${stage1Done ? '✓' : '1.'} Ảnh khung hình</span>
+          <span class="muted">→</span>
+          <span class="step-pill ${stage2Active ? 'active' : ''}">${stage2Active ? '2.' : '2.'} Tự gắn &amp; Video MP4 (${q.clipsDone || 0}/${q.clipsTotal || '?'})</span>`
+        : `<span class="step-pill active">🎬 Video ngắn Veo 3 (${q.clipsDone || 0}/${q.clipsTotal || '?'})</span>`;
+
+    return {
+      cls: 'scene-progress-wrap',
+      html: `
+        <div class="scene-progress-top">
+          <div class="scene-progress-steps">${pills}</div>
+          <div class="scene-progress-meta">
+            <span class="scene-progress-elapsed" data-role="scene-elapsed" data-started="${escapeHtml(q.startedAt || q.createdAt || '')}">⏱ ${elapsed}</span>
+            <span class="scene-progress-pct">${pct}%</span>
+            <button type="button" class="btn btn-danger btn-sm" data-cancel-scene-task="${escapeHtml(q.id)}">✕ Dừng</button>
+          </div>
+        </div>
+        <div class="scene-progress-track"><div class="scene-progress-fill" style="width: ${pct}%"></div></div>
+        <div class="scene-progress-msg">
+          <span>${escapeHtml(q.message || 'Đang xử lý...')}</span>
+        </div>`,
+    };
+  }
+
+  if (q.status === 'done') {
+    const elapsed = fmtElapsed(q.startedAt || q.createdAt, q.finishedAt);
+    return {
+      cls: 'scene-progress-wrap is-done',
+      html: `
+        <div class="scene-progress-top">
+          <div class="scene-progress-steps">
+            <span class="step-pill done">✓ Hoàn tất 100%</span>
+            <span class="muted">${escapeHtml(q.message || '')}</span>
+          </div>
+          <div class="scene-progress-meta">
+            ${elapsed ? `<span class="scene-progress-elapsed">⏱ ${elapsed}</span>` : ''}
+            <span class="scene-progress-pct">100%</span>
+          </div>
+        </div>
+        <div class="scene-progress-track"><div class="scene-progress-fill is-done" style="width: 100%"></div></div>`,
+    };
+  }
+
+  if (q.status === 'failed') {
+    return {
+      cls: 'scene-progress-wrap is-failed',
+      html: `
+        <div class="scene-progress-top">
+          <div class="scene-progress-steps">
+            <span class="badge badge-danger">⚠ Thất bại</span>
+            <span class="muted">${escapeHtml(q.error || q.message || 'Đã có lỗi xảy ra.')}</span>
+          </div>
+          <div class="scene-progress-meta">
+            <button type="button" class="btn btn-primary btn-sm" data-retry-oneshot="${escapeHtml(scene.id)}">↻ Thử lại Render 1 thể</button>
+          </div>
+        </div>
+        <div class="scene-progress-track"><div class="scene-progress-fill is-failed" style="width: 100%"></div></div>`,
+    };
+  }
+
+  return { cls: 'scene-progress-wrap is-hidden', html: '' };
+}
+
+function bindProgressEvents(container) {
+  container.querySelectorAll('[data-cancel-scene-task]').forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        const res = await api(`/api/queue/${encodeURIComponent(btn.dataset.cancelSceneTask)}/cancel`, { method: 'POST' });
+        state.queue = res.queue || state.queue;
+        renderQueueBanner();
+        syncScenesDOM();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    };
+  });
+  container.querySelectorAll('[data-retry-oneshot]').forEach((btn) => {
+    btn.onclick = () => enqueueScenes('one_shot', [btn.dataset.retryOneshot]);
+  });
+}
+
+function startElapsedTicker() {
+  setInterval(() => {
+    document.querySelectorAll('[data-role="scene-elapsed"]').forEach((el) => {
+      const started = el.dataset.started;
+      if (started) el.textContent = `⏱ ${fmtElapsed(started)}`;
+    });
+  }, 1000);
+}
+
 function queueBadgeHtml(sceneId) {
   const q = state.queue?.byScene?.[sceneId];
   if (!q) return '';
@@ -508,6 +641,18 @@ function syncScenesDOM() {
       badgesEl.innerHTML = `${statusBadgeHtml(scene)} ${queueBadgeHtml(scene.id)} ${pacingBadgeHtml(scene)}`;
     }
 
+    const progEl = card.querySelector('[data-role="scene-progress"]');
+    if (progEl) {
+      const nextProg = buildSceneProgressHtml(scene);
+      const nextSig = `${nextProg.cls}|${nextProg.html}`;
+      if (progEl.dataset.sig !== nextSig) {
+        progEl.dataset.sig = nextSig;
+        progEl.className = nextProg.cls;
+        progEl.innerHTML = nextProg.html;
+        bindProgressEvents(progEl);
+      }
+    }
+
     const alertsEl = card.querySelector('[data-role="scene-alerts"]');
     if (alertsEl) {
       alertsEl.innerHTML =
@@ -556,6 +701,7 @@ function renderScenes() {
 
   container.innerHTML = scenes
     .map((scene) => {
+      const prog = buildSceneProgressHtml(scene);
       return `
         <article class="scene-card" data-scene-id="${escapeHtml(scene.id)}">
           <div class="scene-head">
@@ -574,6 +720,8 @@ function renderScenes() {
               <button type="button" class="btn btn-ghost btn-sm" data-del-scene="${scene.id}" title="Xóa cảnh">🗑</button>
             </div>
           </div>
+
+          <div data-role="scene-progress" class="${prog.cls}" data-sig="${escapeHtml(`${prog.cls}|${prog.html}`)}">${prog.html}</div>
 
           <div class="scene-body">
             <div class="stack">
@@ -698,6 +846,7 @@ function bindSceneEvents(container) {
 
   container.querySelectorAll('[data-role="image-strip"]').forEach(bindImageStripEvents);
   container.querySelectorAll('[data-role="video-strip"]').forEach(bindVideoStripEvents);
+  container.querySelectorAll('[data-role="scene-progress"]').forEach(bindProgressEvents);
 
   container.querySelectorAll('[data-render-oneshot]').forEach((btn) => {
     btn.onclick = () => enqueueScenes('one_shot', [btn.dataset.renderOneshot]);
@@ -1023,7 +1172,7 @@ async function pollQueue() {
     }
 
     if (state.queue.running) {
-      scheduleQueuePoll(1800);
+      scheduleQueuePoll(1000);
     }
   } catch {
     if (state.queue?.running) scheduleQueuePoll(3000);
@@ -1187,7 +1336,7 @@ async function applyUpdateNow() {
       method: 'POST',
       body: JSON.stringify({ force }),
     });
-    fb.textContent = `✓ ${res.message} Đang nạp lại giao diện...`;
+    fb.textContent = `✓ ${res.message} Ứng dụng đang tự khởi động lại để nạp bản mới...`;
     const back = await pollUntilServerBack();
     if (back) {
       window.location.reload();
@@ -1260,6 +1409,7 @@ async function refreshAccounts() {
 // ---- Boot ----
 async function init() {
   setupDialogs();
+  startElapsedTicker();
 
   document.querySelectorAll('.step-tab').forEach((btn) => {
     btn.onclick = () => switchTab(btn.dataset.tab);

@@ -535,27 +535,54 @@ export async function resetFlowComposer(page, flowProjectId, signal) {
     editor = await waitForVisibleSelector(page, FLOW_EDITOR, 30_000);
   }
 
-  if (editor) {
-    const existing = await editor.evaluate((el) => el.textContent?.trim() || '').catch(() => '');
-    if (existing) {
-      await editor.evaluate((el) => el.focus());
-      await page.keyboard.down('Control');
-      await page.keyboard.press('KeyA');
-      await page.keyboard.up('Control');
-      await page.keyboard.press('Backspace');
-      await waitMs(120, signal);
-    }
+  // Prefer Google Flow's native clear-prompt button first (clears prompt + chips in one click)
+  const nativeCleared = await page
+    .evaluate((boxSel) => {
+      const box = document.querySelector(boxSel);
+      if (!box) return false;
+      const clearBtn =
+        box.querySelector('button.clear-button') ||
+        Array.from(box.querySelectorAll('button')).find((b) =>
+          /xoá câu lệnh|xóa câu lệnh|clear prompt/i.test(`${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''}`),
+        );
+      if (clearBtn && !clearBtn.disabled) {
+        clearBtn.click();
+        return true;
+      }
+      return false;
+    }, FLOW_PROMPT_BOX)
+    .catch(() => false);
+  if (nativeCleared) {
+    await waitMs(220, signal);
   }
 
-  // Click actual attachment/chip close buttons inside prompt box — never force full-page reload for decorative images
-  for (let i = 0; i < 8; i++) {
+  // Remove any remaining attached image chips (hover .chip-container -> click .hover-icon-overlay / cancel icon)
+  for (let i = 0; i < 8 && (await countComposerImgs(page)) > 0; i++) {
     const removed = await page
       .evaluate((boxSel) => {
         const box = document.querySelector(boxSel);
         if (!box) return false;
+        const chip = box.querySelector('button.chip-container');
+        if (chip) {
+          chip.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+          chip.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+          const overlay = chip.querySelector('.hover-icon-overlay, mat-icon.hover-icon');
+          if (overlay) {
+            overlay.click();
+            return true;
+          }
+          chip.click();
+          return true;
+        }
         const buttons = Array.from(box.querySelectorAll('button'));
         const rm = buttons.find((b) => {
-          if (b.disabled || b.classList.contains('settings-trigger-button') || b.classList.contains('add-menu-trigger') || b.classList.contains('generate-icon-button')) {
+          if (
+            b.disabled ||
+            b.classList.contains('settings-trigger-button') ||
+            b.classList.contains('add-menu-trigger') ||
+            b.classList.contains('generate-icon-button') ||
+            b.classList.contains('chip-container')
+          ) {
             return false;
           }
           const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.className || ''}`.toLowerCase();
@@ -574,7 +601,20 @@ export async function resetFlowComposer(page, flowProjectId, signal) {
       }, FLOW_PROMPT_BOX)
       .catch(() => false);
     if (!removed) break;
-    await waitMs(180, signal);
+    await waitMs(220, signal);
+  }
+
+  editor = await page.$(FLOW_EDITOR).catch(() => null);
+  if (editor) {
+    const existing = await editor.evaluate((el) => el.textContent?.trim() || '').catch(() => '');
+    if (existing) {
+      await editor.evaluate((el) => {
+        el.focus();
+        document.execCommand('selectAll', false);
+        document.execCommand('delete', false);
+      });
+      await waitMs(100, signal);
+    }
   }
 }
 
@@ -787,11 +827,23 @@ export async function attachImagesToFlowComposer(page, flowProjectId, filePaths,
     }
   }
 
-  // Strategy B: Open add-menu-trigger / frame-slot picker -> pick existing mediaId OR upload via FileChooser / file input
+  // Strategy B: Prefer First/Start Frame slot (never End Frame), then add-menu-trigger / generic button
   try {
-    const pickerTrigger =
-      (await page.$(`${FLOW_PROMPT_BOX} button.add-menu-trigger`)) ??
-      (await page.$(`${FLOW_PROMPT_BOX} button[aria-label*="frame" i], ${FLOW_PROMPT_BOX} button[aria-label*="khung" i], ${FLOW_PROMPT_BOX} button[aria-label*="thành phần" i], ${FLOW_PROMPT_BOX} button[aria-label*="ingredient" i], ${FLOW_PROMPT_BOX} button[aria-label*="add" i], ${FLOW_PROMPT_BOX} button[aria-label*="upload" i]`));
+    const startFrameHandle = await page
+      .evaluateHandle((boxSel) => {
+        const box = document.querySelector(boxSel);
+        if (!box) return null;
+        const btns = Array.from(box.querySelectorAll('button')).filter((b) => !b.disabled && !b.classList.contains('clear-button') && !b.classList.contains('settings-trigger-button') && !b.classList.contains('generate-icon-button'));
+        const matchText = (b) => `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.textContent || ''}`.toLowerCase();
+        return (
+          btns.find((b) => /first frame|start frame|khung hình đầu|khung đầu|bắt đầu|frame 1/.test(matchText(b)) && !/end frame|last frame|cuối/.test(matchText(b))) ||
+          box.querySelector('button.add-menu-trigger') ||
+          btns.find((b) => /frame|khung|thành phần|ingredient|upload|\badd\b/.test(matchText(b)) && !/end frame|last frame|cuối/.test(matchText(b))) ||
+          null
+        );
+      }, FLOW_PROMPT_BOX)
+      .catch(() => null);
+    const pickerTrigger = startFrameHandle?.asElement?.() || null;
 
     if (pickerTrigger) {
       await domClick(pickerTrigger);
@@ -1106,7 +1158,7 @@ export async function generateKeyframesForScene({
     await configureFlowSettings(page, {
       kind: 'image',
       aspectRatio: settings.aspectRatio || '16:9',
-      imageModel: settings.imageModel || 'Nano Banana Pro',
+      imageModel: settings.imageModel || 'Nano Banana 3',
       outputCount: settings.imageOutputCount || 2,
     });
     if (refsToAttach.length > 0) {
@@ -1179,7 +1231,12 @@ export async function generateKeyframesForScene({
       }
     }
     if (!targetUrl) continue;
-    onProgress?.({ step: 'downloading', message: `Cảnh ${scene.order}: Đang tải ảnh ${i + 1}/${rows.length}...` });
+    onProgress?.({
+      step: 'downloading',
+      message: `Cảnh ${scene.order}: Đang tải ảnh ${i + 1}/${rows.length}...`,
+      imagesDone: i,
+      imagesTotal: rows.length,
+    });
     const buf = await downloadMediaBufferFromFlowPage(page, targetUrl, signal);
     const filename = `scene_${scene.order}_img_${Date.now()}_${i + 1}_${crypto.randomUUID().slice(0, 4)}.jpg`;
     const filePath = path.join(outputDir, filename);
@@ -1193,6 +1250,12 @@ export async function generateKeyframesForScene({
       flowProjectId,
       size: buf.length,
       createdAt: new Date().toISOString(),
+    });
+    onProgress?.({
+      step: 'downloading',
+      message: `Cảnh ${scene.order}: Đã tải ${images.length}/${rows.length} ảnh khung hình.`,
+      imagesDone: images.length,
+      imagesTotal: rows.length,
     });
   }
   if (images.length === 0) throw new Error('Không tải được ảnh khung hình nào từ Google Flow.');
@@ -1309,7 +1372,9 @@ export async function pollVideoGenerationsForScene({
     onProgress?.({
       step: 'polling',
       message: `Cảnh ${scene.order}: Flow đang render ${remaining.length}/${pending.length} video (lần ${attempt}/${maxPolls})...`,
-      progress: Math.min(95, Math.round((attempt / maxPolls) * 80) + Math.round((completed.length / pending.length) * 20)),
+      progress: Math.min(95, Math.round((attempt / maxPolls) * 55) + Math.round((completed.length / pending.length) * 45)),
+      clipsDone: completed.length,
+      clipsTotal: pending.length,
     });
 
     await waitMs(8000, signal);

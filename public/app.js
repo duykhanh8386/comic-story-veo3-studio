@@ -7,8 +7,10 @@ const state = {
   activeTab: 'script',
   activeJobId: null,
   jobTimer: null,
-  queue: { running: false, activeCount: 0, items: [], activeItems: [], byScene: {}, progress: 0, message: '' },
+  queue: { running: false, concurrency: 3, inFlightVideoCount: 0, projectMutationSeq: 0, activeCount: 0, items: [], activeItems: [], byScene: {}, progress: 0, message: '' },
   queueTimer: null,
+  galleryDirty: true,
+  lastProjectMutationSeq: -1,
   updaterStatus: null,
   saveTimer: null,
   modalVideoCtx: null,
@@ -82,18 +84,25 @@ function estimateClientSpeech(text, clipDur = 8) {
 
 function updateVoiceMismatchNotice(selectedLang) {
   const noticeEl = $('voiceLangMismatchNotice');
+  const transBtn = $('btnTranslateScenesNow');
   if (!noticeEl) return;
   const sample = (state.project?.scenes || []).map((s) => s.narrationText || '').join(' ').trim();
   if (!sample) {
     noticeEl.hidden = true;
+    if (transBtn) transBtn.hidden = true;
     return;
   }
   const detected = detectClientLanguage(sample);
   if (detected !== selectedLang) {
     noticeEl.hidden = false;
-    noticeEl.textContent = `⚠ Kịch bản hiện tại đang là ${LANG_NAMES[detected] || detected}, nhưng ngôn ngữ giọng đọc đang chọn ${LANG_NAMES[selectedLang] || selectedLang}. Khi ghép video lớn, hệ thống sẽ tự ưu tiên giọng khớp với ngôn ngữ kịch bản để tránh bị lẫn giọng.`;
+    noticeEl.textContent = `🌐 Kịch bản đang là ${LANG_NAMES[detected] || detected} — khi ghép Video Lớn, tool sẽ TỰ ĐỘNG DỊCH lời thoại & chữ Sub sang ${LANG_NAMES[selectedLang] || selectedLang} và đọc bằng giọng đã chọn (hoặc bấm nút Dịch bên dưới để đổi luôn lời thoại các cảnh).`;
+    if (transBtn) {
+      transBtn.hidden = false;
+      transBtn.textContent = `🌐 Dịch toàn bộ lời thoại & sub sang ${LANG_NAMES[selectedLang] || selectedLang}`;
+    }
   } else {
     noticeEl.hidden = true;
+    if (transBtn) transBtn.hidden = true;
   }
 }
 
@@ -143,6 +152,9 @@ function switchTab(tabId) {
   document.querySelectorAll('.tab-panel').forEach((panel) => {
     panel.classList.toggle('active', panel.id === `panel-${tabId}`);
   });
+  if (tabId === 'assemble' && state.galleryDirty) {
+    renderGalleryAndTimeline();
+  }
 }
 
 function bindSegmented(groupId, onSelect) {
@@ -166,6 +178,50 @@ function setSegmentedValue(groupId, value) {
 
 function getSegmentedValue(groupId) {
   return $(groupId)?.querySelector('.seg-btn.active')?.dataset.value || '';
+}
+
+function restoreVideoFacade(wrapper) {
+  if (!wrapper || !wrapper.dataset.inlineUrl) return;
+  const url = wrapper.dataset.inlineUrl;
+  const poster = wrapper.dataset.inlinePoster || '';
+  const dur = wrapper.dataset.inlineDur || '';
+  const v = wrapper.querySelector('video');
+  if (v) {
+    v.pause();
+    v.removeAttribute('src');
+    v.load();
+  }
+  const facade = document.createElement('div');
+  facade.className = 'video-poster-facade';
+  facade.dataset.inlineVideo = url;
+  facade.dataset.poster = poster;
+  facade.dataset.dur = dur;
+  facade.innerHTML =
+    `${poster ? `<img src="${escapeHtml(poster)}" alt="" loading="lazy" decoding="async" />` : ''}` +
+    `<span class="video-play-btn" aria-label="Phát video">▶</span>` +
+    `${dur ? `<span class="video-dur-pill">${escapeHtml(dur)}</span>` : ''}`;
+  wrapper.replaceWith(facade);
+}
+
+function mountInlineVideoPlayer(facade) {
+  document.querySelectorAll('.video-inline-active').forEach(restoreVideoFacade);
+  const url = facade.dataset.inlineVideo || '';
+  const poster = facade.dataset.poster || '';
+  const dur = facade.dataset.dur || '';
+  const wrap = document.createElement('div');
+  wrap.className = 'video-inline-active';
+  wrap.dataset.inlineUrl = url;
+  wrap.dataset.inlinePoster = poster;
+  wrap.dataset.inlineDur = dur;
+  const video = document.createElement('video');
+  video.src = url;
+  if (poster) video.poster = poster;
+  video.controls = true;
+  video.autoplay = true;
+  video.playsInline = true;
+  wrap.appendChild(video);
+  facade.replaceWith(wrap);
+  video.play().catch(() => {});
 }
 
 // ---- Dialog backdrop light-dismiss ----
@@ -200,6 +256,11 @@ function setupDialogs() {
   };
 
   document.body.addEventListener('click', (e) => {
+    const inlineFacade = e.target.closest('[data-inline-video]');
+    if (inlineFacade) {
+      mountInlineVideoPlayer(inlineFacade);
+      return;
+    }
     const zoom = e.target.closest('.zoomable');
     if (zoom && zoom.src) {
       openImagePreview(zoom.src, zoom.dataset.caption || zoom.alt || 'Xem ảnh');
@@ -366,7 +427,11 @@ function renderProject() {
 
   renderCustomRefs();
   renderScenes();
-  renderGalleryAndTimeline();
+  if (state.activeTab === 'assemble') {
+    renderGalleryAndTimeline();
+  } else {
+    state.galleryDirty = true;
+  }
   renderMasterOutput();
   updateTabCounters();
 }
@@ -710,7 +775,7 @@ function buildImagesStripHtml(scene) {
       const url = projectFileUrl(state.project.id, 'images', img.filename);
       return `
         <div class="media-tile ${isSel ? 'selected' : ''}">
-          <img src="${url}" alt="Khung hình cảnh ${scene.order}" class="zoomable" data-caption="Cảnh ${scene.order} · Ảnh khung hình" />
+          <img src="${url}" loading="lazy" decoding="async" alt="Khung hình cảnh ${scene.order}" class="zoomable" data-caption="Cảnh ${scene.order} · Ảnh khung hình" />
           <div class="media-tile-foot">
             <button type="button" class="btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}" data-select-img="${scene.id}|${img.id}">
               ${isSel ? '✓ Khung gốc' : 'Chọn'}
@@ -732,11 +797,16 @@ function buildVideosStripHtml(scene) {
     .map((v) => {
       const isSel = (scene.selectedVideoIds || []).includes(v.id);
       const url = projectFileUrl(state.project.id, 'videos', v.filename);
+      const durText = fmtSec(v.durationSec);
       return `
         <div class="media-tile ${isSel ? 'selected-video' : ''}">
-          <video src="${url}" poster="${posterUrl}" controls preload="metadata" playsinline></video>
+          <div class="video-poster-facade" data-inline-video="${escapeHtml(url)}" data-poster="${escapeHtml(posterUrl)}" data-dur="${escapeHtml(durText)}" title="Bấm để phát thử ngay trong khung">
+            ${posterUrl ? `<img src="${escapeHtml(posterUrl)}" alt="" loading="lazy" decoding="async" />` : ''}
+            <span class="video-play-btn" aria-label="Phát video">▶</span>
+            <span class="video-dur-pill">${escapeHtml(durText)}</span>
+          </div>
           <div class="media-tile-foot">
-            <span>#${v.variantIndex || 1} · ${fmtSec(v.durationSec)}</span>
+            <span>#${v.variantIndex || 1} · ${durText}</span>
             <div class="media-tile-btns">
               <button type="button" class="btn btn-ghost btn-sm" data-preview-video="${scene.id}|${v.id}" title="Phóng to xem thử MP4">🔍 Xem lớn</button>
               <button type="button" class="btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}" data-toggle-vid="${scene.id}|${v.id}">
@@ -1187,6 +1257,7 @@ async function toggleSceneVideoSelection(sceneId, vidId) {
 }
 
 function renderGalleryAndTimeline() {
+  state.galleryDirty = false;
   const gallery = $('galleryContainer');
   const strip = $('timelineStrip');
   const scenes = state.project?.scenes || [];
@@ -1208,11 +1279,16 @@ function renderGalleryAndTimeline() {
             .map((v) => {
               const isSel = (scene.selectedVideoIds || []).includes(v.id);
               const url = projectFileUrl(state.project.id, 'videos', v.filename);
+              const durText = fmtSec(v.durationSec);
               return `
                 <div class="media-tile ${isSel ? 'selected-video' : ''}">
-                  <video src="${url}" poster="${posterUrl}" controls preload="metadata" playsinline></video>
+                  <div class="video-poster-facade" data-inline-video="${escapeHtml(url)}" data-poster="${escapeHtml(posterUrl)}" data-dur="${escapeHtml(durText)}" title="Bấm để phát thử ngay">
+                    ${posterUrl ? `<img src="${escapeHtml(posterUrl)}" alt="" loading="lazy" decoding="async" />` : ''}
+                    <span class="video-play-btn" aria-label="Phát video">▶</span>
+                    <span class="video-dur-pill">${escapeHtml(durText)}</span>
+                  </div>
                   <div class="media-tile-foot">
-                    <span>Clip #${v.variantIndex || 1} · ${fmtSec(v.durationSec)}</span>
+                    <span>Clip #${v.variantIndex || 1} · ${durText}</span>
                     <div class="media-tile-btns">
                       <button type="button" class="btn btn-ghost btn-sm" data-preview-video="${scene.id}|${v.id}" title="Xem lớn">🔍</button>
                       <button type="button" class="btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}" data-gallery-toggle="${scene.id}|${v.id}">
@@ -1308,9 +1384,10 @@ function renderMasterOutput() {
 async function enqueueScenes(mode, sceneIds = null, { onlyPending = false } = {}) {
   if (!state.project) return;
   try {
+    const concurrency = Number($('queueConcurrencySelect')?.value) || 3;
     const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/queue`, {
       method: 'POST',
-      body: JSON.stringify({ mode, sceneIds, onlyPending }),
+      body: JSON.stringify({ mode, sceneIds, onlyPending, concurrency }),
     });
     state.queue = res.queue || state.queue;
     renderQueueBanner();
@@ -1390,17 +1467,23 @@ async function pollQueue() {
     state.queue = res.queue || state.queue;
     renderQueueBanner();
 
-    if (state.project && (state.queue.running || wasRunning)) {
+    const curSeq = Number(state.queue?.projectMutationSeq ?? -1);
+    const projectMutated = curSeq !== state.lastProjectMutationSeq || (wasRunning && !state.queue.running);
+    if (state.project && projectMutated) {
+      state.lastProjectMutationSeq = curSeq;
       const pRes = await api(`/api/projects/${encodeURIComponent(state.project.id)}`);
       state.project = pRes.project;
       if (state.activeTab === 'storyboard') {
         syncScenesDOM();
       } else if (state.activeTab === 'assemble') {
-        // Avoid tearing down playing gallery videos unnecessarily while queue runs
         const isPlayingGallery = Array.from($('galleryContainer').querySelectorAll('video')).some((v) => !v.paused && !v.ended);
         if (!isPlayingGallery) renderGalleryAndTimeline();
+      } else {
+        state.galleryDirty = true;
       }
       updateTabCounters();
+    } else if (state.project && state.activeTab === 'storyboard' && (state.queue.running || wasRunning)) {
+      syncScenesDOM();
     }
 
     if (state.queue.doneCount > prevDone && !state.queue.running && wasRunning) {
@@ -1411,7 +1494,7 @@ async function pollQueue() {
     }
 
     if (state.queue.running) {
-      scheduleQueuePoll(1000);
+      scheduleQueuePoll(1200);
     }
   } catch {
     if (state.queue?.running) scheduleQueuePoll(3000);
@@ -1886,6 +1969,39 @@ async function init() {
       enqueueScenes('videos', null, { onlyPending: false });
     } else {
       enqueueScenes('videos', null, { onlyPending: true });
+    }
+  };
+
+  $('queueConcurrencySelect').onchange = async () => {
+    const concurrency = Number($('queueConcurrencySelect').value) || 3;
+    try {
+      const res = await api('/api/queue/config', { method: 'POST', body: JSON.stringify({ concurrency }) });
+      state.queue = res.queue || state.queue;
+      showToast(`Đã đặt tốc độ xoay vòng: ${res.concurrency} cảnh / lúc.`, 'ok', 2800);
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
+
+  $('btnTranslateScenesNow').onclick = async () => {
+    if (!state.project) return;
+    const btn = $('btnTranslateScenesNow');
+    const lang = $('voiceLanguageSelect').value || 'ko';
+    btn.disabled = true;
+    btn.textContent = '⏳ Đang dịch toàn bộ lời thoại & phụ đề...';
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/translate-narration`, {
+        method: 'POST',
+        body: JSON.stringify({ language: lang }),
+      });
+      state.project = res.project;
+      renderProject();
+      showToast(`Đã dịch xong ${res.translatedCount} phân cảnh sang ${LANG_NAMES[lang] || lang}!`, 'ok', 4500);
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      btn.disabled = false;
+      updateVoiceMismatchNotice($('voiceLanguageSelect').value || 'ko');
     }
   };
 

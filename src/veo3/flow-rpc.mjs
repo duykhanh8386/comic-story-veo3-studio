@@ -220,7 +220,12 @@ function extractResultRows(payload) {
 }
 
 async function readFlowWizParams(page) {
-  return page.evaluate(() => {
+  const curUrl = page.url();
+  const cached = page._flowWizCache;
+  if (cached && cached.url === curUrl && Date.now() - cached.ts < 45_000 && cached.params?.buildLabel) {
+    return cached.params;
+  }
+  const params = await page.evaluate(() => {
     const wiz = window.WIZ_global_data || {};
     const html = document.documentElement.innerHTML;
     const lastBatch = performance
@@ -228,7 +233,7 @@ async function readFlowWizParams(page) {
       .map((r) => r.name)
       .filter((n) => n.includes('/data/batchexecute'))
       .at(-1);
-    const params = lastBatch ? new URL(lastBatch).searchParams : new URLSearchParams();
+    const sp = lastBatch ? new URL(lastBatch).searchParams : new URLSearchParams();
     const readKey = (key) => {
       const val = wiz[key];
       if (typeof val === 'string' || typeof val === 'number') return String(val);
@@ -244,13 +249,17 @@ async function readFlowWizParams(page) {
       return html.match(/AIQ-[A-Za-z0-9._:-]+:\d+/)?.[0] || '';
     };
     return {
-      buildLabel: readKey('cfb2h') || params.get('bl') || '',
-      fSid: readKey('FdrFJe') || params.get('f.sid') || '',
+      buildLabel: readKey('cfb2h') || sp.get('bl') || '',
+      fSid: readKey('FdrFJe') || sp.get('f.sid') || '',
       at: findAt(),
-      hl: params.get('hl') || 'en-GB',
-      reqId: Number(params.get('_reqid')) || Math.floor(Date.now() % 1e8),
+      hl: sp.get('hl') || 'en-GB',
+      reqId: Number(sp.get('_reqid')) || Math.floor(Date.now() % 1e8),
     };
   });
+  if (params?.buildLabel) {
+    page._flowWizCache = { url: curUrl, ts: Date.now(), params };
+  }
+  return params;
 }
 
 export async function callFlowRpcOnPage(page, { rpcId, payload, sourcePath = '/', signal }) {
@@ -292,6 +301,7 @@ export async function callFlowRpcOnPage(page, { rpcId, payload, sourcePath = '/'
 
   const nl = rawRes.indexOf('\n');
   const status = Number(rawRes.slice(0, nl)) || 0;
+  if (status >= 400) page._flowWizCache = null;
   const text = nl >= 0 ? rawRes.slice(nl + 1) : rawRes;
   const calls = parseBatchExecuteFrames(text);
   return { status, text, calls };
@@ -469,7 +479,7 @@ async function findVideoUrlInDom(page, mediaId) {
     .catch(() => null);
 }
 
-export async function fetchFlowAssetDetail({ page, projectId, mediaId, signal, isVideo = false }) {
+export async function fetchFlowAssetDetail({ page, projectId, mediaId, signal, isVideo = false, allowDomFallback = true }) {
   const res = await callFlowRpcOnPage(page, {
     rpcId: 'as29s',
     sourcePath: `/project/${projectId}`,
@@ -493,7 +503,7 @@ export async function fetchFlowAssetDetail({ page, projectId, mediaId, signal, i
   let videoUrl = strictVideoUrl || extracted.videoUrls[0] || undefined;
   const imageUrl = strictImageUrl || extracted.imageUrls[0] || undefined;
 
-  if (!videoUrl && isVideo) {
+  if (!videoUrl && isVideo && allowDomFallback) {
     const domUrl = await findVideoUrlInDom(page, mediaId);
     if (domUrl) videoUrl = domUrl;
   }

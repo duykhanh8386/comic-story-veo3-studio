@@ -9,8 +9,9 @@ import {
 } from '../veo3/flow-dom-runner.mjs';
 import { getProject, getProjectPaths, updateProject } from './story-store.mjs';
 
-const SUBMIT_BREATHER_MS = 2000;
-const MAX_HISTORY_ITEMS = 40;
+const DEFAULT_MAX_CONCURRENT_SCENES = 3;
+const SUBMIT_BREATHER_MS = 1500;
+const MAX_HISTORY_ITEMS = 60;
 
 const ACTIVE_STATUSES = new Set(['queued', 'submitting', 'rendering_video']);
 
@@ -95,11 +96,28 @@ function mapVideoSubmitStepToProgress(step, hasStage1) {
 
 export function createRenderQueue({ resolveReferenceItems }) {
   const tasks = [];
+  const inFlightPolls = new Map(); // taskId -> Promise<void>
   const progressTimers = new Map(); // taskId -> interval
+  let maxConcurrentScenes = DEFAULT_MAX_CONCURRENT_SCENES;
+  let projectMutationSeq = 0;
   let loopRunning = false;
   let globalNotice = '';
   let lastProgress = 0;
   let currentBatchId = 0;
+
+  function setConcurrency(n) {
+    const parsed = Number(n);
+    if (Number.isFinite(parsed)) {
+      maxConcurrentScenes = Math.min(4, Math.max(1, Math.round(parsed)));
+    }
+    return maxConcurrentScenes;
+  }
+
+  function mutateProject(projectId, mutator) {
+    const res = updateProject(projectId, mutator);
+    projectMutationSeq += 1;
+    return res;
+  }
 
   // Persistent Flow session held only while queue has active work
   let sessionWorker = null;
@@ -199,6 +217,9 @@ export function createRenderQueue({ resolveReferenceItems }) {
 
     return {
       running: activeCount > 0,
+      concurrency: maxConcurrentScenes,
+      inFlightVideoCount: inFlightPolls.size,
+      projectMutationSeq,
       activeCount,
       queuedCount: queued.length,
       submittingCount: submitting.length,
@@ -320,7 +341,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
     if (!ACTIVE_STATUSES.has(task.status)) return { ok: true, task: publicTask(task), queue: getSnapshot() };
     task._controller.abort();
     setTaskState(task, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${task.sceneOrder}: Đã hủy.`, error: null });
-    updateProject(task.projectId, (proj) => {
+    mutateProject(task.projectId, (proj) => {
       const s = proj.scenes.find((x) => x.id === task.sceneId);
       if (s && (s.status === 'generating_image' || s.status === 'generating_video')) {
         s.status = s.videos?.length ? 'video_ready' : s.keyframeImages?.length ? 'image_ready' : 'draft';
@@ -337,7 +358,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
       setTaskState(task, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${task.sceneOrder}: Đã dừng.`, error: null });
       count += 1;
       try {
-        updateProject(task.projectId, (proj) => {
+        mutateProject(task.projectId, (proj) => {
           const s = proj.scenes.find((x) => x.id === task.sceneId);
           if (s && (s.status === 'generating_image' || s.status === 'generating_video')) {
             s.status = s.videos?.length ? 'video_ready' : s.keyframeImages?.length ? 'image_ready' : 'draft';
@@ -363,6 +384,9 @@ export function createRenderQueue({ resolveReferenceItems }) {
   async function ensureSessionForProject(project, signal, onProgress) {
     const desiredAccountId = String(project.settings?.accountId || '');
     if (sessionWorker && sessionAccountId !== desiredAccountId && desiredAccountId) {
+      if (inFlightPolls.size > 0) {
+        await Promise.allSettled([...inFlightPolls.values()]);
+      }
       await releaseSession();
     }
 
@@ -402,7 +426,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
     const paths = getProjectPaths(task.projectId);
     const refs = resolveReferenceItems(liveProj);
 
-    updateProject(task.projectId, (proj) => {
+    mutateProject(task.projectId, (proj) => {
       const s = proj.scenes.find((x) => x.id === liveScene.id);
       if (s) {
         s.status = 'generating_image';
@@ -419,6 +443,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
         referenceItems: refs,
         outputDir: paths.images,
         signal,
+        hasBackgroundPolls: inFlightPolls.size > 0,
         onProgress: ({ step, message, imagesDone, imagesTotal }) => {
           const mapped = mapImageStepToProgress(step, task.mode, { imagesDone, imagesTotal });
           const nextPatch = {
@@ -440,7 +465,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
       stopProgressTicker(task.id);
 
       const primaryImg = result.images[0] || null;
-      updateProject(task.projectId, (proj) => {
+      mutateProject(task.projectId, (proj) => {
         const s = proj.scenes.find((x) => x.id === liveScene.id);
         if (!s) return;
         s.keyframeImages.push(...result.images);
@@ -462,80 +487,104 @@ export function createRenderQueue({ resolveReferenceItems }) {
     }
   }
 
-  async function runVideoPollStep({ task, page, liveScene, submitted, outputDir, hasStage1 = true }) {
+  function startBackgroundVideoPoll({ task, page, liveScene, submitted, outputDir, hasStage1 = true }) {
     const startPct = hasStage1 ? 66 : 38;
     const spanPct = 98 - startPct;
     const totalClips = submitted.generations.length;
 
-    try {
-      setTaskState(task, {
-        status: 'rendering_video',
-        phase: 'video_rendering',
-        stepStage: 2,
-        clipsDone: 0,
-        clipsTotal: totalClips,
-        progress: Math.max(task.progress, startPct),
-        message: `Cảnh ${liveScene.order}: Flow đang render ${totalClips} video MP4...`,
-      });
+    const promise = (async () => {
+      try {
+        setTaskState(task, {
+          status: 'rendering_video',
+          phase: 'video_rendering',
+          stepStage: 2,
+          clipsDone: 0,
+          clipsTotal: totalClips,
+          progress: Math.max(task.progress, startPct),
+          message: `Cảnh ${liveScene.order}: Flow đang render ${totalClips} video MP4...`,
+        });
 
-      let downloadedSoFar = 0;
-      await pollVideoGenerationsForScene({
-        page,
-        scene: liveScene,
-        generations: submitted.generations,
-        selectedVideoModelLabel: submitted.selectedVideoModelLabel,
-        durationSec: submitted.durationSec,
-        outputDir,
-        signal: task._controller.signal,
-        onProgress: ({ message, progress, clipsDone, clipsTotal }) => {
-          const pNorm = typeof progress === 'number' ? Math.max(0, Math.min(100, progress)) / 100 : 0;
-          const computed = Math.min(98, startPct + Math.round(pNorm * spanPct));
-          setTaskState(task, {
-            phase: 'video_rendering',
-            stepStage: 2,
-            message,
-            progress: Math.max(task.progress, computed),
-            ...(typeof clipsDone === 'number' ? { clipsDone } : {}),
-            ...(typeof clipsTotal === 'number' ? { clipsTotal } : {}),
-          });
-        },
-        onVideoReady: (vid) => {
-          downloadedSoFar += 1;
-          updateProject(task.projectId, (proj) => {
-            const s = proj.scenes.find((x) => x.id === liveScene.id);
-            if (!s) return;
-            s.videos.push(vid);
-            if (s.selectedVideoIds.length === 0) s.selectedVideoIds = [vid.id];
-          });
-          const clipPct = Math.min(98, startPct + Math.round((downloadedSoFar / Math.max(1, totalClips)) * spanPct));
-          setTaskState(task, {
-            phase: 'video_rendering',
-            clipsDone: downloadedSoFar,
-            clipsTotal: totalClips,
-            progress: Math.max(task.progress, clipPct),
-            message: `Cảnh ${liveScene.order}: Đã tải xong video #${vid.variantIndex} (${downloadedSoFar}/${totalClips} · ${vid.durationSec}s)!`,
-          });
-        },
-      });
+        let downloadedSoFar = 0;
+        await pollVideoGenerationsForScene({
+          page,
+          scene: liveScene,
+          generations: submitted.generations,
+          selectedVideoModelLabel: submitted.selectedVideoModelLabel,
+          durationSec: submitted.durationSec,
+          outputDir,
+          signal: task._controller.signal,
+          onProgress: ({ message, progress, clipsDone, clipsTotal }) => {
+            const pNorm = typeof progress === 'number' ? Math.max(0, Math.min(100, progress)) / 100 : 0;
+            const computed = Math.min(98, startPct + Math.round(pNorm * spanPct));
+            setTaskState(task, {
+              phase: 'video_rendering',
+              stepStage: 2,
+              message,
+              progress: Math.max(task.progress, computed),
+              ...(typeof clipsDone === 'number' ? { clipsDone } : {}),
+              ...(typeof clipsTotal === 'number' ? { clipsTotal } : {}),
+            });
+          },
+          onVideoReady: (vid) => {
+            downloadedSoFar += 1;
+            mutateProject(task.projectId, (proj) => {
+              const s = proj.scenes.find((x) => x.id === liveScene.id);
+              if (!s) return;
+              s.videos.push(vid);
+              if (s.selectedVideoIds.length === 0) s.selectedVideoIds = [vid.id];
+            });
+            const clipPct = Math.min(98, startPct + Math.round((downloadedSoFar / Math.max(1, totalClips)) * spanPct));
+            setTaskState(task, {
+              phase: 'video_rendering',
+              clipsDone: downloadedSoFar,
+              clipsTotal: totalClips,
+              progress: Math.max(task.progress, clipPct),
+              message: `Cảnh ${liveScene.order}: Đã tải xong video #${vid.variantIndex} (${downloadedSoFar}/${totalClips} · ${vid.durationSec}s)!`,
+            });
+          },
+        });
 
-      updateProject(task.projectId, (proj) => {
-        const s = proj.scenes.find((x) => x.id === liveScene.id);
-        if (!s) return;
-        s.status = 'video_ready';
-        if (submitted.notice) s.notice = submitted.notice;
-      });
-      setTaskState(task, {
-        status: 'done',
-        phase: 'done',
-        stepStage: 2,
-        clipsDone: downloadedSoFar || totalClips,
-        clipsTotal: totalClips,
-        progress: 100,
-        message: `Cảnh ${liveScene.order}: Hoàn tất ${downloadedSoFar || totalClips} video ngắn MP4!`,
-      });
-    } finally {
-      stopProgressTicker(task.id);
-    }
+        mutateProject(task.projectId, (proj) => {
+          const s = proj.scenes.find((x) => x.id === liveScene.id);
+          if (!s) return;
+          s.status = 'video_ready';
+          if (submitted.notice) s.notice = submitted.notice;
+        });
+        setTaskState(task, {
+          status: 'done',
+          phase: 'done',
+          stepStage: 2,
+          clipsDone: downloadedSoFar || totalClips,
+          clipsTotal: totalClips,
+          progress: 100,
+          message: `Cảnh ${liveScene.order}: Hoàn tất ${downloadedSoFar || totalClips} video ngắn MP4!`,
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || task.status === 'cancelled') {
+          setTaskState(task, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${liveScene.order}: Đã hủy.` });
+          return;
+        }
+        mutateProject(task.projectId, (proj) => {
+          const s = proj.scenes.find((x) => x.id === liveScene.id);
+          if (s) {
+            s.status = s.videos?.length ? 'video_ready' : 'error';
+            s.lastError = err.message;
+          }
+        });
+        setTaskState(task, {
+          status: 'failed',
+          phase: 'failed',
+          error: err.message,
+          message: `Lỗi video Cảnh ${liveScene.order}: ${err.message}`,
+        });
+      } finally {
+        stopProgressTicker(task.id);
+        inFlightPolls.delete(task.id);
+        pruneHistory();
+      }
+    })();
+
+    inFlightPolls.set(task.id, promise);
   }
 
   async function processTask(task) {
@@ -623,6 +672,17 @@ export function createRenderQueue({ resolveReferenceItems }) {
         throw new Error('Không tạo được ảnh khung hình gốc để làm tham chiếu video.');
       }
 
+      // Ensure rolling concurrency slot is free right before submitting video
+      while (inFlightPolls.size >= maxConcurrentScenes) {
+        setTaskState(task, {
+          status: 'queued',
+          phase: 'queued',
+          message: `Cảnh ${freshScene.order}: Đang đợi 1 trong ${inFlightPolls.size} cảnh trên Veo 3 xong để xoay vòng...`,
+        });
+        await Promise.race([...inFlightPolls.values(), waitMs(2500, signal).catch(() => {})]);
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      }
+
       // Step 2: Submit video with the generated/selected image automatically attached as start frame / reference
       setTaskState(task, {
         status: 'submitting',
@@ -635,7 +695,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
       const submitScene = submitProj.scenes.find((s) => s.id === task.sceneId);
       if (!submitScene) throw new Error('Phân cảnh đã bị xóa.');
 
-      updateProject(task.projectId, (proj) => {
+      mutateProject(task.projectId, (proj) => {
         const s = proj.scenes.find((x) => x.id === submitScene.id);
         if (s) {
           s.status = 'generating_video';
@@ -651,6 +711,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
         keyframeMediaId: chosenImg.flowProjectId === flowProjectId ? (chosenImg.mediaId || '') : '',
         settings: submitProj.settings,
         signal,
+        hasBackgroundPolls: inFlightPolls.size > 0,
         onProgress: ({ step, message }) => {
           const mapped = mapVideoSubmitStepToProgress(step, ranStage1);
           setTaskState(task, {
@@ -663,8 +724,8 @@ export function createRenderQueue({ resolveReferenceItems }) {
       });
 
       const paths = getProjectPaths(task.projectId);
-      // Strictly sequential: wait until ALL videos for this scene finish rendering & downloading
-      await runVideoPollStep({
+      // Rolling pipeline: poll this scene's Veo 3 video in background so the next scene can submit immediately!
+      startBackgroundVideoPoll({
         task,
         page,
         liveScene: submitScene,
@@ -673,7 +734,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
         hasStage1: ranStage1,
       });
 
-      // Small breather before moving on to the next queued scene on the shared Flow tab
+      // Brief breather before submitting the next rolling scene on the shared Flow tab
       await waitMs(SUBMIT_BREATHER_MS, signal).catch(() => {});
     } catch (err) {
       if (err?.code === 'need_login' && account?.id) {
@@ -691,7 +752,22 @@ export function createRenderQueue({ resolveReferenceItems }) {
       try {
         while (true) {
           const next = tasks.find((t) => t.status === 'queued');
-          if (!next) break;
+          if (!next) {
+            if (inFlightPolls.size > 0) {
+              await Promise.race([...inFlightPolls.values()]);
+              continue;
+            }
+            break;
+          }
+
+          // Rolling N-scene slot gate (applies to BOTH one_shot and videos modes!)
+          if (next.mode !== 'keyframes' && inFlightPolls.size >= maxConcurrentScenes) {
+            setTaskState(next, {
+              message: `Cảnh ${next.sceneOrder}: Đang đợi 1 trong ${inFlightPolls.size} cảnh trên Veo 3 hoàn tất để xoay vòng vào ngay...`,
+            });
+            await Promise.race([...inFlightPolls.values()]);
+            continue;
+          }
 
           try {
             await processTask(next);
@@ -699,7 +775,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
             if (err?.name === 'AbortError' || next.status === 'cancelled') {
               setTaskState(next, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${next.sceneOrder}: Đã hủy.` });
             } else {
-              updateProject(next.projectId, (proj) => {
+              mutateProject(next.projectId, (proj) => {
                 const s = proj.scenes.find((x) => x.id === next.sceneId);
                 if (s) {
                   s.status = s.videos?.length ? 'video_ready' : 'error';
@@ -713,7 +789,6 @@ export function createRenderQueue({ resolveReferenceItems }) {
                 message: `Lỗi Cảnh ${next.sceneOrder}: ${err.message}`,
               });
               if (err?.code === 'need_login') {
-                // Pause remaining queued tasks with clear login message instead of spamming
                 for (const rem of tasks) {
                   if (rem.status === 'queued') {
                     setTaskState(rem, {
@@ -731,9 +806,11 @@ export function createRenderQueue({ resolveReferenceItems }) {
           pruneHistory();
         }
       } finally {
+        if (inFlightPolls.size > 0) {
+          await Promise.allSettled([...inFlightPolls.values()]);
+        }
         await releaseSession();
         loopRunning = false;
-        // Re-check in case a user clicked right as the loop exited
         if (tasks.some((t) => t.status === 'queued')) {
           ensureLoop();
         }
@@ -746,6 +823,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
     getSnapshot,
     cancelTask,
     cancelAll,
-    hasActiveWork: () => tasks.some((t) => ACTIVE_STATUSES.has(t.status)),
+    setConcurrency,
+    hasActiveWork: () => tasks.some((t) => ACTIVE_STATUSES.has(t.status)) || inFlightPolls.size > 0,
   };
 }

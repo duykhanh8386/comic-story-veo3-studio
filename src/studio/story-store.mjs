@@ -113,6 +113,8 @@ function parseJsonSafe(raw) {
   return JSON.parse(String(raw ?? '').replace(/^\uFEFF/, ''));
 }
 
+const projectMemCache = new Map(); // id -> { mtimeMs, size, project }
+
 export function listProjects() {
   ensureRoot();
   const entries = fs.readdirSync(PROJECTS_ROOT, { withFileTypes: true });
@@ -166,9 +168,15 @@ export function createProject({ name = 'Truyện tranh Veo 3 mới', scriptText 
 export function getProject(id) {
   const paths = getProjectPaths(id);
   if (!fs.existsSync(paths.metaFile)) {
+    projectMemCache.delete(id);
     const err = new Error('Không tìm thấy dự án.');
     err.status = 404;
     throw err;
+  }
+  const stat = fs.statSync(paths.metaFile);
+  const cached = projectMemCache.get(id);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return structuredClone(cached.project);
   }
   const data = parseJsonSafe(fs.readFileSync(paths.metaFile, 'utf8'));
   const rawSettings = data.settings || {};
@@ -187,6 +195,7 @@ export function getProject(id) {
   data.customReferences = Array.isArray(data.customReferences) ? data.customReferences : [];
   data.scenes = Array.isArray(data.scenes) ? data.scenes : [];
   ensureSceneDirectorFields(data.scenes, data.settings);
+  projectMemCache.set(id, { mtimeMs: stat.mtimeMs, size: stat.size, project: structuredClone(data) });
   return data;
 }
 
@@ -194,6 +203,12 @@ export function saveProject(project) {
   const paths = ensureProjectDirs(project.id);
   project.updatedAt = new Date().toISOString();
   atomicWriteJson(paths.metaFile, project);
+  try {
+    const stat = fs.statSync(paths.metaFile);
+    projectMemCache.set(project.id, { mtimeMs: stat.mtimeMs, size: stat.size, project: structuredClone(project) });
+  } catch {
+    projectMemCache.delete(project.id);
+  }
   return project;
 }
 
@@ -204,6 +219,7 @@ export function updateProject(id, mutator) {
 }
 
 export function deleteProject(id) {
+  projectMemCache.delete(id);
   const paths = getProjectPaths(id);
   if (fs.existsSync(paths.root)) {
     fs.rmSync(paths.root, { recursive: true, force: true });

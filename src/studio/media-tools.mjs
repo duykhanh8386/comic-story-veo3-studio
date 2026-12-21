@@ -214,9 +214,9 @@ export async function probeMedia(filePath, signal) {
 export async function trimAudioSilence(inputPath, outputPath, signal) {
   const { ffmpeg } = resolveMediaBinaries();
   const filter =
-    'silenceremove=start_periods=1:start_silence=0.08:start_threshold=-45dB,' +
+    'silenceremove=start_periods=1:start_silence=0.05:start_threshold=-42dB,' +
     'areverse,' +
-    'silenceremove=start_periods=1:start_silence=0.08:start_threshold=-45dB,' +
+    'silenceremove=start_periods=1:start_silence=0.05:start_threshold=-42dB,' +
     'areverse';
 
   try {

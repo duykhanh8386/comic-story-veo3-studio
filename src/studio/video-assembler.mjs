@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_ADAM_VOICE, resolveVoiceForLanguage, synthesizeSpeechToFile } from '../voice/adam-tts.mjs';
+import {
+  DEFAULT_ADAM_VOICE,
+  normalizeLanguageCode,
+  resolveVoiceForLanguage,
+  synthesizeSpeechToFile,
+} from '../voice/adam-tts.mjs';
 import { detectTextLanguage } from './script-planner.mjs';
+import { translateTextsBatch } from './translator.mjs';
 import { probeMedia, resolveMediaBinaries, runCommandBin } from './media-tools.mjs';
 
 export function buildAtempoChain(tempo) {
@@ -39,7 +45,7 @@ export function computeSceneSyncPlan({
   minVoiceRate = 0.92,
   maxVoiceRate = 1.2,
   maxVideoSpeedup = 1.25,
-  leadIn = 0.12,
+  leadIn = 0.08,
   tailPad = 0.18,
 }) {
   const V = Math.max(0.5, Number(originalVideoSec) || 0);
@@ -54,42 +60,48 @@ export function computeSceneSyncPlan({
       adjustedAudioSec: 0,
       finalSceneSec: V,
       videoStretch: 1.0,
+      leadIn,
+      tailPad,
       status: 'silent',
     };
   }
 
   const windowSec = Math.max(0.4, V - margin);
-  const ratio = A / windowSec;
+  const minStretch = 1 / Math.max(1.0, Number(maxVideoSpeedup) || 1.25);
 
   let voiceRate = 1.0;
   let finalSceneSec = V;
+  let videoStretch = 1.0;
   let status = 'natural_fit';
 
-  if (ratio <= 1.0) {
-    if (syncMode === 'smart' && A + 0.65 < V) {
-      voiceRate = ratio < 0.75 ? Math.max(minVoiceRate, 0.95) : 1.0;
+  if (A + margin <= V) {
+    if (syncMode === 'smart') {
+      // Natural voice speed (keep very short lines slightly relaxed without dragging)
+      voiceRate = A < 2.6 ? Math.max(minVoiceRate, 0.96) : 1.0;
       const adjusted = A / voiceRate;
-      finalSceneSec = Math.min(V, Math.max(V / maxVideoSpeedup, adjusted + 0.45));
-      status = 'tightened_video';
+      // Cut cleanly right after narration finishes (+0.26s margin) so ZERO dead air remains
+      finalSceneSec = Math.min(V, Math.max(1.8, adjusted + margin));
+      // Speed up video gently (at most maxVideoSpeedup, e.g. 1.25x) and trim any extra tail cleanly
+      const idealStretch = finalSceneSec / V;
+      videoStretch = Math.max(minStretch, idealStretch);
+      status = idealStretch < minStretch ? 'trimmed_and_paced' : 'tightened_video';
     } else {
       voiceRate = 1.0;
       finalSceneSec = V;
+      videoStretch = 1.0;
       status = 'padded_silence';
     }
   } else if (syncMode === 'preserve_video') {
-    voiceRate = Math.min(1.45, ratio);
+    voiceRate = Math.min(1.45, A / windowSec);
     finalSceneSec = V;
+    videoStretch = 1.0;
     status = voiceRate > maxVoiceRate ? 'voice_accelerated_fixed_video' : 'voice_matched_fixed_video';
   } else {
-    voiceRate = Math.min(maxVoiceRate, ratio);
+    voiceRate = Math.max(1.0, Math.min(maxVoiceRate, A / windowSec));
     const adjusted = A / voiceRate;
-    if (adjusted + margin <= V) {
-      finalSceneSec = V;
-      status = 'voice_matched';
-    } else {
-      finalSceneSec = adjusted + margin;
-      status = 'video_stretched_smooth';
-    }
+    finalSceneSec = Math.max(V, adjusted + margin);
+    videoStretch = finalSceneSec / V;
+    status = finalSceneSec > V ? 'video_stretched_smooth' : 'voice_matched';
   }
 
   return {
@@ -98,7 +110,7 @@ export function computeSceneSyncPlan({
     voiceRate: Math.round(voiceRate * 1000) / 1000,
     adjustedAudioSec: Math.round((A / voiceRate) * 1000) / 1000,
     finalSceneSec: Math.round(finalSceneSec * 1000) / 1000,
-    videoStretch: Math.round((finalSceneSec / V) * 1000) / 1000,
+    videoStretch: Math.round(videoStretch * 1000) / 1000,
     leadIn,
     tailPad,
     status,
@@ -119,7 +131,7 @@ async function runWithConcurrency(items, limit, worker) {
   return results;
 }
 
-async function concatRawSceneClips(clipPaths, outPath, width, height, signal) {
+async function concatRawSceneClips(clipPaths, outPath, width, height, signal, { keepAudio = false } = {}) {
   if (clipPaths.length === 1) return clipPaths[0];
   const { ffmpeg } = resolveMediaBinaries();
   const tmpDir = path.dirname(outPath);
@@ -127,13 +139,14 @@ async function concatRawSceneClips(clipPaths, outPath, width, height, signal) {
   for (let i = 0; i < clipPaths.length; i++) {
     const info = await probeMedia(clipPaths[i], signal);
     const segOut = path.join(tmpDir, `pre_norm_${i}.mp4`);
+    const useSourceAudio = Boolean(keepAudio && info.hasAudio);
     const args = ['-v', 'error', '-nostdin', '-y', '-i', clipPaths[i]];
-    if (!info.hasAudio) args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+    if (!useSourceAudio) args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
     args.push(
       '-vf',
       `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=30,format=yuv420p`,
       '-map', '0:v:0',
-      '-map', info.hasAudio ? '0:a:0' : '1:a:0',
+      '-map', useSourceAudio ? '0:a:0' : '1:a:0',
       '-shortest',
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
       '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
@@ -176,13 +189,11 @@ export async function assembleStoryMasterVideo({
     throw new Error('Bạn chưa chọn video con nào để ghép.');
   }
 
-  const combinedNarration = selectedScenes.map((e) => e.scene.narrationText || '').join(' ').trim();
+  const rawLines = selectedScenes.map(({ scene }) => String(scene.narrationText || '').trim());
+  const combinedNarration = rawLines.join(' ').trim();
   const detectedLang = combinedNarration ? detectTextLanguage(combinedNarration) : null;
-  const targetLang = syncOptions.language || project.settings?.language || detectedLang || 'en';
-  const effectiveLang =
-    detectedLang && ['ko', 'ja', 'vi'].includes(detectedLang) && detectedLang !== targetLang
-      ? detectedLang
-      : targetLang;
+  // ALWAYS honor the user's selected target language (never override back to script source language!)
+  const effectiveLang = normalizeLanguageCode(syncOptions.language || project.settings?.language || detectedLang || 'vi');
   const chosenVoice = resolveVoiceForLanguage(voiceConfig?.id || project.settings?.voiceId, effectiveLang);
 
   fs.mkdirSync(paths.audio, { recursive: true });
@@ -195,20 +206,32 @@ export async function assembleStoryMasterVideo({
   const maxVideoSpeedup = Number(syncOptions.maxVideoSpeedup ?? project.settings?.maxVideoSpeedup ?? 1.25);
   const keepAmbientAudio = Boolean(syncOptions.keepAmbientAudio ?? project.settings?.keepAmbientAudio ?? false);
   const burnSubtitles = Boolean(syncOptions.burnSubtitles ?? project.settings?.burnSubtitles ?? false);
-  const leadIn = 0.12;
+  const autoTranslate = syncOptions.autoTranslate !== false;
+  const leadIn = 0.08;
   const tailPad = 0.18;
 
   try {
+    let spokenLines = rawLines;
+    const needsTranslation = autoTranslate && rawLines.some((line) => line && detectTextLanguage(line) !== effectiveLang);
+    if (needsTranslation) {
+      onProgress?.({
+        step: 'translate',
+        progress: 4,
+        message: `Đang tự động dịch lời dẫn & phụ đề sang ${effectiveLang.toUpperCase()}...`,
+      });
+      spokenLines = await translateTextsBatch(rawLines, effectiveLang, { cacheDir: paths.audio, signal });
+    }
+
     let ttsDone = 0;
-    const ttsResults = await runWithConcurrency(selectedScenes, 2, async ({ scene }) => {
-      const text = String(scene.narrationText || '').trim();
+    const ttsResults = await runWithConcurrency(selectedScenes, 2, async ({ scene }, idx) => {
+      const text = String(spokenLines[idx] || '').trim();
       if (!text) {
         ttsDone++;
         return { path: null, duration: 0, text: '' };
       }
       onProgress?.({
         step: 'tts',
-        progress: Math.round((ttsDone / selectedScenes.length) * 35),
+        progress: 5 + Math.round((ttsDone / selectedScenes.length) * 30),
         message: `Đang tạo giọng đọc ${chosenVoice.name} cho Cảnh ${scene.order} (${ttsDone + 1}/${selectedScenes.length})...`,
       });
       const res = await synthesizeSpeechToFile({
@@ -222,7 +245,7 @@ export async function assembleStoryMasterVideo({
       ttsDone++;
       onProgress?.({
         step: 'tts',
-        progress: Math.round((ttsDone / selectedScenes.length) * 35),
+        progress: 5 + Math.round((ttsDone / selectedScenes.length) * 30),
         message: `Đã xong giọng đọc Cảnh ${scene.order} (${ttsDone}/${selectedScenes.length}) — ${res.duration.toFixed(1)}s`,
       });
       return { ...res, text };
@@ -252,6 +275,7 @@ export async function assembleStoryMasterVideo({
         width,
         height,
         signal,
+        { keepAudio: keepAmbientAudio },
       );
       const videoInfo = await probeMedia(rawSceneVideo, signal);
       const syncPlan = computeSceneSyncPlan({
@@ -277,6 +301,7 @@ export async function assembleStoryMasterVideo({
 
       const args = ['-v', 'error', '-nostdin', '-y', '-i', rawSceneVideo];
       const delayMs = Math.round(leadIn * 1000);
+      const fadeOutStart = Math.max(0.1, syncPlan.finalSceneSec - 0.045).toFixed(3);
 
       if (tts.path && tts.duration > 0.05) {
         args.push('-i', tts.path);
@@ -289,14 +314,15 @@ export async function assembleStoryMasterVideo({
         if (keepAmbientAudio && videoInfo.hasAudio) {
           const fc =
             `[0:v]${vf}[v];` +
-            `[1:a]${voiceFilters.join(',')},atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS[vo];` +
+            `[1:a]${voiceFilters.join(',')},atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.025,afade=t=out:st=${fadeOutStart}:d=0.045[vo];` +
             `[0:a]${buildAtempoChain(1 / syncPlan.videoStretch)},aformat=sample_rates=44100:channel_layouts=stereo,volume=0.14,apad,atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS[bg];` +
             `[vo][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]`;
           args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
         } else {
+          // Pure TTS narration track: completely discard Veo 3's [0:a] audio stream!
           const fc =
             `[0:v]${vf}[v];` +
-            `[1:a]${voiceFilters.join(',')},atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS[a]`;
+            `[1:a]${voiceFilters.join(',')},atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.025,afade=t=out:st=${fadeOutStart}:d=0.045[a]`;
           args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
         }
       } else if (keepAmbientAudio && videoInfo.hasAudio) {

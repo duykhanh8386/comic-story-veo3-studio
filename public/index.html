@@ -281,6 +281,12 @@
         <div class="batch-bar-main">
           <div class="action-bar-left">
             <button id="btnRenderAllOneShot" class="btn btn-primary btn-batch-hero" type="button">🚀 Render 1 Thể Tất Cả Các Cảnh (Chạy lần lượt)</button>
+            <select id="queueConcurrencySelect" class="select-compact" style="width:auto;min-width:195px;flex:none" title="Số cảnh gửi xoay vòng song song lên Veo 3 cùng lúc">
+              <option value="3" selected>⚡ Xoay vòng 3 cảnh / lúc (Nhanh ×3)</option>
+              <option value="2">⚡ Xoay vòng 2 cảnh / lúc</option>
+              <option value="1">1 cảnh tuần tự</option>
+              <option value="4">⚡ Xoay vòng 4 cảnh / lúc</option>
+            </select>
             <button id="btnStopBatchInline" class="btn btn-danger" type="button" hidden>⏹ Dừng Hàng Chờ</button>
             <button id="btnRerunAllOneShot" class="btn btn-secondary btn-sm" type="button" hidden>↻ Chạy lại tất cả</button>
             <button id="btnReimaginePending" class="btn btn-secondary btn-sm" type="button" title="Tự sinh lại Khung cảnh, Hoạt cảnh &amp; bộ đôi Prompt Ảnh/Video cho các cảnh chưa tạo video">✨ Tối ưu Khung cảnh &amp; Prompt</button>
@@ -353,6 +359,7 @@
                 </select>
               </div>
               <div id="voiceLangMismatchNotice" class="scene-notice" hidden></div>
+              <button id="btnTranslateScenesNow" class="btn btn-secondary btn-sm" type="button" hidden>🌐 Dịch toàn bộ lời thoại &amp; sub sang ngôn ngữ đang chọn</button>
               <div>
                 <label for="voiceSelect">Chọn giọng kể chuyện</label>
                 <div class="row-gap">
@@ -365,8 +372,8 @@
               <div>
                 <label for="syncModeSelect">Chế độ khớp giọng đọc &amp; khung hình từng video con</label>
                 <select id="syncModeSelect" class="select">
-                  <option value="smart">Đồng bộ thông minh (Khuyên dùng) — Giữ giọng Adam tự nhiên 0.92x–1.20x &amp; tự co giãn mượt video con</option>
-                  <option value="preserve_video">Giữ nguyên độ dài gốc từng video con — Căn nghỉ / tốc độ theo từng clip</option>
+                  <option value="smart">Đồng bộ tự nhiên khít giọng (Khuyên dùng) — Tự cắt khoảng lặng cuối video con &amp; giữ nhịp mượt 1.0x–1.25x</option>
+                  <option value="preserve_video">Giữ nguyên độ dài gốc 8s từng video con (có khoảng nghỉ cuối clip)</option>
                 </select>
                 <p class="hint">Hệ thống tự cắt khoảng lặng thừa, sau đó căn chỉnh tốc độ giọng đọc Adam và khung hình từng video con để <strong>không bị chậm quá hay nhanh quá</strong>.</p>
               </div>

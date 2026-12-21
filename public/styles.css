@@ -555,6 +555,8 @@ label { display: block; font-size: 12px; font-weight: 500; color: var(--muted); 
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 420px;
 }
 .scene-head {
   display: flex;
@@ -651,6 +653,70 @@ details.prompt-box[open] summary { margin-bottom: 8px; color: var(--text); }
   background: #000;
 }
 .preview-full-video[hidden], .preview-full-img[hidden] { display: none; }
+
+/* Lightweight click-to-play video poster facade (0 decoders until clicked) */
+.video-poster-facade {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #070a0f;
+  cursor: pointer;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+}
+.video-poster-facade img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.video-play-btn {
+  position: relative;
+  z-index: 2;
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.9);
+  background: rgba(12, 15, 21, 0.72);
+  color: #fff;
+  font-size: 16px;
+  display: grid;
+  place-items: center;
+  padding-left: 3px;
+  transition: transform 0.15s ease, background 0.15s ease;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+.video-poster-facade:hover .video-play-btn {
+  transform: scale(1.1);
+  background: var(--primary);
+}
+.video-dur-pill {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 2;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.78);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.video-inline-active {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #000;
+}
+.video-inline-active video {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
 
 /* Updater Modal */
 .updater-grid {
@@ -779,6 +845,8 @@ details.prompt-box[open] summary { margin-bottom: 8px; color: var(--text); }
   border-radius: var(--radius-sm);
   padding: 12px;
   background: var(--bg-elevated);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
 }
 .gallery-scene-head {
   display: flex;

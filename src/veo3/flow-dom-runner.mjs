@@ -620,13 +620,17 @@ async function dismissUploadConsentIfPresent(page) {
   }
 }
 
-export async function resetFlowComposer(page, flowProjectId, signal) {
+export async function resetFlowComposer(page, flowProjectId, signal, { hasBackgroundPolls = false } = {}) {
   checkAbort(signal);
   await closeSettingsPopover(page).catch(() => {});
   await page.keyboard.press('Escape').catch(() => {});
   await dismissUploadConsentIfPresent(page);
 
   let editor = await page.$(FLOW_EDITOR).catch(() => null);
+  if (!editor && hasBackgroundPolls) {
+    // Protect in-flight background polls on the shared tab by waiting before ever reloading
+    editor = await waitForVisibleSelector(page, FLOW_EDITOR, 8_000).catch(() => null);
+  }
   if (!editor) {
     // Only reload if the editor itself is completely missing/detached
     await page.goto(new URL(`/project/${flowProjectId}`, FLOW_HOME_URL).toString(), {
@@ -1125,6 +1129,12 @@ function isPolicyImageRefError(err) {
   return reason.includes('prominent_people') || reason.includes('ip_input_image') || reason.includes('minor_input_image');
 }
 
+function isTransientThrottleError(err) {
+  if (!(err instanceof FlowRpcError)) return false;
+  const body = String(err.responseBody || '');
+  return err.status === 429 || /throttled|too_much_traffic|resource_exhausted|too many requests/i.test(body);
+}
+
 async function waitForFlowRpcResponse(page, flowProjectId, rpcNames, triggerFn, signal, timeoutMs = 240_000) {
   checkAbort(signal);
   let cleanup = () => {};
@@ -1244,6 +1254,7 @@ export async function generateKeyframesForScene({
   outputDir,
   signal,
   onProgress,
+  hasBackgroundPolls = false,
 }) {
   fs.mkdirSync(outputDir, { recursive: true });
   const activeRefs = (referenceItems || []).filter((r) => r?.path && fs.existsSync(r.path));
@@ -1258,7 +1269,7 @@ export async function generateKeyframesForScene({
         ? `Cảnh ${scene.order}: ${retryReason || 'Thử lại tạo ảnh...'}`
         : `Cảnh ${scene.order}: Đang thiết lập chế độ Hình ảnh (${targetModel}) trên Google Flow...`,
     });
-    await resetFlowComposer(page, flowProjectId, signal);
+    await resetFlowComposer(page, flowProjectId, signal, { hasBackgroundPolls });
     await configureFlowSettings(page, {
       kind: 'image',
       aspectRatio: settings.aspectRatio || '16:9',
@@ -1290,7 +1301,24 @@ export async function generateKeyframesForScene({
     rpcRes = await runAttempt(activeRefs, false);
   } catch (err) {
     if (err?.name === 'AbortError') throw err;
-    if (activeRefs.some((r) => r.role === 'comic') && isPolicyImageRefError(err)) {
+    if (isTransientThrottleError(err)) {
+      onProgress?.({
+        step: 'prepare',
+        message: `Cảnh ${scene.order}: Flow đang bận do chạy nhiều cảnh song song, tự thử lại sau 14s...`,
+      });
+      await waitMs(14_000, signal);
+      try {
+        rpcRes = await runAttempt(activeRefs, true, null, 'Thử lại tạo ảnh sau khi chờ Flow giải phóng...');
+      } catch (err2) {
+        if (err2 instanceof FlowRpcError) {
+          throw Object.assign(
+            new Error(formatFlowError(err2.status, err2.responseBody, activeModel, false)),
+            { code: isAuthExpiredError(err2.status, err2.responseBody) ? 'need_login' : isQuotaError(err2.status, err2.responseBody) ? 'quota' : 'flow_error' },
+          );
+        }
+        throw err2;
+      }
+    } else if (activeRefs.some((r) => r.role === 'comic') && isPolicyImageRefError(err)) {
       notice = 'Google Flow từ chối đính kèm Ảnh 2 do bộ lọc nhân vật/bản quyền. Đã tự động giữ Ảnh 3 (Mascot) và mô tả chất liệu truyện tranh bằng prompt.';
       try {
         rpcRes = await runAttempt(
@@ -1411,6 +1439,7 @@ export async function submitVideoForScene({
   settings,
   signal,
   onProgress,
+  hasBackgroundPolls = false,
 }) {
   const durationSec = [4, 6, 8].includes(Number(settings.clipDurationSec)) ? Number(settings.clipDurationSec) : 8;
   const outputCount = Math.min(4, Math.max(1, Number(settings.videoOutputCount) || 4));
@@ -1421,7 +1450,7 @@ export async function submitVideoForScene({
     message: `Cảnh ${scene.order}: Thiết lập Video → ${subMode === 'ingredients' ? 'Thành phần' : 'Khung hình'} → ${settings.aspectRatio} → Veo 3.1 Lite → ${durationSec}s → x${outputCount}...`,
   });
 
-  await resetFlowComposer(page, flowProjectId, signal);
+  await resetFlowComposer(page, flowProjectId, signal, { hasBackgroundPolls });
   // Configure Video mode settings BEFORE attaching the start frame so toggling mode does not clear chips
   const cfg = await configureFlowSettings(page, {
     kind: 'video',
@@ -1469,13 +1498,38 @@ export async function submitVideoForScene({
       180_000,
     );
   } catch (err) {
-    if (err instanceof FlowRpcError) {
+    if (isTransientThrottleError(err)) {
+      onProgress?.({
+        step: 'submitting',
+        message: `Cảnh ${scene.order}: Flow đang bận do chạy nhiều cảnh song song, tự thử lại sau 14s...`,
+      });
+      await waitMs(14_000, signal);
+      try {
+        rpcRes = await waitForFlowRpcResponse(
+          page,
+          flowProjectId,
+          VIDEO_SUBMIT_RPCS,
+          () => trustedSubmitPrompt(page, submitBtn, VIDEO_SUBMIT_RPCS, flowProjectId, signal),
+          signal,
+          180_000,
+        );
+      } catch (err2) {
+        if (err2 instanceof FlowRpcError) {
+          throw Object.assign(
+            new Error(formatFlowError(err2.status, err2.responseBody, cfg.selectedVideoModelLabel, true)),
+            { code: isAuthExpiredError(err2.status, err2.responseBody) ? 'need_login' : isQuotaError(err2.status, err2.responseBody) ? 'quota' : 'flow_error' },
+          );
+        }
+        throw err2;
+      }
+    } else if (err instanceof FlowRpcError) {
       throw Object.assign(
         new Error(formatFlowError(err.status, err.responseBody, cfg.selectedVideoModelLabel, true)),
         { code: isAuthExpiredError(err.status, err.responseBody) ? 'need_login' : isQuotaError(err.status, err.responseBody) ? 'quota' : 'flow_error' },
       );
+    } else {
+      throw err;
     }
-    throw err;
   }
 
   const payload = rpcRes.calls.find((c) => c.rpcId === rpcRes.rpcId)?.payload;

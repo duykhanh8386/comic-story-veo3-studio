@@ -47,6 +47,7 @@ import {
   updateProject,
 } from './studio/story-store.mjs';
 import { createRenderQueue } from './studio/render-queue.mjs';
+import { translateTextsBatch } from './studio/translator.mjs';
 import { assembleStoryMasterVideo } from './studio/video-assembler.mjs';
 import { applyLatestUpdate, checkLatestUpdate, getLocalVersionInfo } from './updater.mjs';
 import {
@@ -482,6 +483,33 @@ function buildApp() {
     }
   });
 
+  app.post('/api/projects/:id/translate-narration', async (req, res) => {
+    try {
+      const p = getProject(req.params.id);
+      const targetLang = normalizeLanguageCode(req.body?.language || p.settings?.language || 'ko');
+      const paths = getProjectPaths(p.id);
+      const rawLines = p.scenes.map((s) => String(s.narrationText || '').trim());
+      const translated = await translateTextsBatch(rawLines, targetLang, { cacheDir: paths.audio });
+      let translatedCount = 0;
+      const project = updateProject(p.id, (proj) => {
+        proj.settings.language = targetLang;
+        proj.settings.voiceId = resolveVoiceForLanguage(proj.settings.voiceId, targetLang).id;
+        proj.scenes.forEach((scene, idx) => {
+          const nextText = String(translated[idx] || '').trim();
+          if (nextText && nextText !== scene.narrationText) {
+            scene.narrationText = nextText;
+            translatedCount += 1;
+          }
+          Object.assign(scene, estimateSpeechSeconds(scene.narrationText, proj.settings.clipDurationSec, targetLang));
+        });
+        return proj;
+      });
+      res.json({ ok: true, translatedCount, language: targetLang, project });
+    } catch (err) {
+      res.status(err.status || 500).json({ error: err.message });
+    }
+  });
+
   app.patch('/api/projects/:id/scenes/:sceneId', (req, res) => {
     try {
       const autoSyncFields = ['sceneSetting', 'sceneAction', 'narratorMode', 'narratorSide', 'narratorExpression', 'narrationText'];
@@ -636,11 +664,19 @@ function buildApp() {
     res.json({ ok: true, queue: renderQueue.getSnapshot() });
   });
 
+  app.post('/api/queue/config', (req, res) => {
+    const concurrency = renderQueue.setConcurrency(req.body?.concurrency);
+    res.json({ ok: true, concurrency, queue: renderQueue.getSnapshot() });
+  });
+
   app.post('/api/projects/:id/queue', (req, res) => {
     try {
       const mode = String(req.body?.mode || 'one_shot');
       const sceneIds = Array.isArray(req.body?.sceneIds) ? req.body.sceneIds : null;
       const onlyPending = Boolean(req.body?.onlyPending);
+      if (req.body?.concurrency !== undefined) {
+        renderQueue.setConcurrency(Number(req.body.concurrency));
+      }
       const result = renderQueue.enqueue({ projectId: req.params.id, sceneIds, mode, onlyPending });
       res.status(202).json({ ok: true, ...result });
     } catch (err) {

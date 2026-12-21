@@ -25,10 +25,14 @@ import {
   DEFAULT_MASCOT_NARRATOR_STYLE,
   NARRATOR_EXPRESSIONS,
   NARRATOR_MODES,
+  SAMPLE_SCRIPTS,
   SAMPLE_VIETNAMESE_SCRIPT,
   buildScenePrompts,
+  detectTextLanguage,
   estimateSpeechSeconds,
   planStoryFromScript,
+  reimagineProjectScenes,
+  reimagineSingleScene,
 } from './studio/script-planner.mjs';
 import {
   APP_ROOT,
@@ -45,7 +49,17 @@ import {
 import { createRenderQueue } from './studio/render-queue.mjs';
 import { assembleStoryMasterVideo } from './studio/video-assembler.mjs';
 import { applyLatestUpdate, checkLatestUpdate, getLocalVersionInfo } from './updater.mjs';
-import { DEFAULT_ADAM_VOICE, listNarratorVoices, resolveVoiceConfig, synthesizeSpeechToFile } from './voice/adam-tts.mjs';
+import {
+  DEFAULT_ADAM_VOICE,
+  SUPPORTED_VOICE_LANGUAGES,
+  getDefaultVoiceForLanguage,
+  getSampleTextForLanguage,
+  listNarratorVoices,
+  normalizeLanguageCode,
+  resolveVoiceConfig,
+  resolveVoiceForLanguage,
+  synthesizeSpeechToFile,
+} from './voice/adam-tts.mjs';
 
 const PUBLIC_DIR = path.join(APP_ROOT, 'public');
 fs.mkdirSync(VOICE_PREVIEWS_DIR, { recursive: true });
@@ -213,6 +227,7 @@ function buildApp() {
         narratorMascot: { ...BUNDLED_REFERENCES.narratorMascot, exists: fs.existsSync(BUNDLED_REFERENCES.narratorMascot.path) },
       },
       adamVoice: DEFAULT_ADAM_VOICE,
+      voiceLanguages: SUPPORTED_VOICE_LANGUAGES,
       accountsCount: accounts.length,
       activeAccount,
       defaults: {
@@ -221,6 +236,7 @@ function buildApp() {
         narratorModes: Object.values(NARRATOR_MODES).map(({ id, label }) => ({ id, label })),
         narratorExpressions: Object.values(NARRATOR_EXPRESSIONS).map(({ id, label }) => ({ id, label })),
         sampleScript: SAMPLE_VIETNAMESE_SCRIPT,
+        sampleScripts: SAMPLE_SCRIPTS,
       },
     });
   });
@@ -291,13 +307,20 @@ function buildApp() {
   });
 
   // Voices
-  app.get('/api/voices', (_req, res) => res.json({ defaultVoice: DEFAULT_ADAM_VOICE, voices: listNarratorVoices() }));
+  app.get('/api/voices', (req, res) => {
+    const lang = req.query?.language ? String(req.query.language).trim().toLowerCase() : null;
+    res.json({
+      languages: SUPPORTED_VOICE_LANGUAGES,
+      defaultVoice: getDefaultVoiceForLanguage(lang || 'en'),
+      voices: listNarratorVoices(lang),
+    });
+  });
   app.post('/api/voices/preview', async (req, res) => {
     try {
-      const voiceConfig = resolveVoiceConfig(req.body?.voiceId);
-      const text =
-        String(req.body?.text || '').trim() ||
-        'Xin chào các bạn, tôi là Adam. Đây là giọng đọc kể chuyện khớp nhịp tự động cùng truyện tranh Veo 3.';
+      const requested = resolveVoiceConfig(req.body?.voiceId);
+      const lang = normalizeLanguageCode(req.body?.language || requested.language || 'en');
+      const voiceConfig = resolveVoiceForLanguage(requested.id, lang);
+      const text = String(req.body?.text || '').trim() || getSampleTextForLanguage(lang);
       const result = await synthesizeSpeechToFile({
         text: text.slice(0, 300),
         voiceConfig,
@@ -308,6 +331,7 @@ function buildApp() {
       res.json({
         ok: true,
         voice: voiceConfig,
+        language: lang,
         duration: result.duration,
         cached: result.cached,
         url: `/voice-previews/${encodeURIComponent(path.basename(result.path))}`,
@@ -380,17 +404,21 @@ function buildApp() {
   // Script Planner
   app.post('/api/projects/:id/plan-script', (req, res) => {
     try {
+      let detectedLanguage = 'vi';
       const project = updateProject(req.params.id, (p) => {
         if (typeof req.body?.scriptText === 'string') p.scriptText = req.body.scriptText;
         if (req.body?.settings && typeof req.body.settings === 'object') p.settings = { ...p.settings, ...req.body.settings };
         if (!String(p.scriptText || '').trim()) {
           throw Object.assign(new Error('Kịch bản đang trống.'), { status: 400 });
         }
+        detectedLanguage = detectTextLanguage(p.scriptText);
+        p.settings.language = detectedLanguage;
+        p.settings.voiceId = resolveVoiceForLanguage(p.settings.voiceId, detectedLanguage).id;
         p.scenes = planStoryFromScript({ scriptText: p.scriptText, settings: p.settings });
         p.masterOutput = null;
         return p;
       });
-      res.json({ ok: true, project });
+      res.json({ ok: true, detectedLanguage, project });
     } catch (err) {
       res.status(err.status || 400).json({ error: err.message });
     }
@@ -404,7 +432,12 @@ function buildApp() {
           id: `scene_${crypto.randomUUID().slice(0, 8)}`,
           order: p.scenes.length + 1,
           narrationText,
-          visualNote: String(req.body?.visualNote || ''),
+          sceneSetting: String(req.body?.sceneSetting || ''),
+          sceneAction: String(req.body?.sceneAction || ''),
+          visualNote: String(req.body?.visualNote || req.body?.sceneAction || ''),
+          shotType: String(req.body?.shotType || ''),
+          shotLabel: String(req.body?.shotLabel || ''),
+          cameraMotion: String(req.body?.cameraMotion || ''),
           narratorMode: req.body?.narratorMode || 'corner_stand',
           narratorSide: req.body?.narratorSide || 'left',
           narratorExpression: req.body?.narratorExpression || 'happy',
@@ -419,10 +452,14 @@ function buildApp() {
           lastError: null,
           notice: null,
         };
-        const prompts = buildScenePrompts(scene, p.settings);
-        scene.imagePrompt = prompts.imagePrompt;
-        scene.videoPrompt = prompts.videoPrompt;
         p.scenes.push(scene);
+        if (scene.sceneSetting || scene.sceneAction) {
+          const prompts = buildScenePrompts(scene, p.settings);
+          scene.imagePrompt = prompts.imagePrompt;
+          scene.videoPrompt = prompts.videoPrompt;
+        } else {
+          reimagineSingleScene(scene, p.scenes, p.settings);
+        }
         return p;
       });
       res.status(201).json({ ok: true, project });
@@ -431,20 +468,59 @@ function buildApp() {
     }
   });
 
+  app.post('/api/projects/:id/reimagine-scenes', (req, res) => {
+    try {
+      let updatedCount = 0;
+      const onlyPending = req.body?.onlyPending !== false;
+      const project = updateProject(req.params.id, (p) => {
+        updatedCount = reimagineProjectScenes(p, { onlyPending });
+        return p;
+      });
+      res.json({ ok: true, updatedCount, onlyPending, project });
+    } catch (err) {
+      res.status(err.status || 400).json({ error: err.message });
+    }
+  });
+
   app.patch('/api/projects/:id/scenes/:sceneId', (req, res) => {
     try {
+      const autoSyncFields = ['sceneSetting', 'sceneAction', 'narratorMode', 'narratorSide', 'narratorExpression', 'narrationText'];
       const project = updateProject(req.params.id, (p) => {
         const scene = p.scenes.find((s) => s.id === req.params.sceneId);
         if (!scene) throw Object.assign(new Error('Không tìm thấy phân cảnh.'), { status: 404 });
-        for (const key of ['narrationText', 'visualNote', 'narratorMode', 'narratorSide', 'narratorExpression', 'imagePrompt', 'videoPrompt', 'selectedImageId']) {
+        for (const key of [
+          'narrationText',
+          'sceneSetting',
+          'sceneAction',
+          'visualNote',
+          'shotType',
+          'shotLabel',
+          'cameraMotion',
+          'narratorMode',
+          'narratorSide',
+          'narratorExpression',
+          'imagePrompt',
+          'videoPrompt',
+          'selectedImageId',
+        ]) {
           if (req.body?.[key] !== undefined) scene[key] = req.body[key];
+        }
+        if (req.body?.sceneAction !== undefined) {
+          scene.visualNote = String(req.body.sceneAction || '');
+        } else if (req.body?.visualNote !== undefined && !scene.sceneAction) {
+          scene.sceneAction = String(req.body.visualNote || '');
         }
         if (Array.isArray(req.body?.selectedVideoIds)) {
           const valid = new Set((scene.videos || []).map((v) => v.id));
           scene.selectedVideoIds = [...new Set(req.body.selectedVideoIds.filter((id) => valid.has(id)))];
         }
         Object.assign(scene, estimateSpeechSeconds(scene.narrationText, p.settings.clipDurationSec));
-        if (req.body?.rebuildPrompts === true) {
+
+        const touchedAutoSync = autoSyncFields.some((k) => req.body?.[k] !== undefined);
+        const manualPromptEdit = req.body?.imagePrompt !== undefined || req.body?.videoPrompt !== undefined;
+        if (req.body?.reimagine === true) {
+          reimagineSingleScene(scene, p.scenes, p.settings);
+        } else if (req.body?.rebuildPrompts === true || (touchedAutoSync && !manualPromptEdit)) {
           const prompts = buildScenePrompts(scene, p.settings);
           scene.imagePrompt = prompts.imagePrompt;
           scene.videoPrompt = prompts.videoPrompt;
@@ -647,8 +723,10 @@ function buildApp() {
     try {
       const p = getProject(req.params.id);
       const paths = getProjectPaths(p.id);
-      const voiceConfig = resolveVoiceConfig(req.body?.voiceId || p.settings?.voiceId);
+      const requestedLang = normalizeLanguageCode(req.body?.language || p.settings?.language || 'vi');
+      const voiceConfig = resolveVoiceForLanguage(req.body?.voiceId || p.settings?.voiceId, requestedLang);
       const syncOptions = {
+        language: requestedLang,
         syncMode: req.body?.syncMode || p.settings?.syncMode || 'smart',
         minVoiceRate: req.body?.minVoiceRate ?? p.settings?.minVoiceRate ?? 0.92,
         maxVoiceRate: req.body?.maxVoiceRate ?? p.settings?.maxVoiceRate ?? 1.2,
@@ -657,6 +735,7 @@ function buildApp() {
         burnSubtitles: Boolean(req.body?.burnSubtitles ?? p.settings?.burnSubtitles ?? false),
       };
       updateProject(p.id, (proj) => {
+        proj.settings.language = requestedLang;
         proj.settings.voiceId = voiceConfig.id;
         proj.settings.syncMode = syncOptions.syncMode;
         proj.settings.keepAmbientAudio = syncOptions.keepAmbientAudio;

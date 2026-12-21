@@ -96,11 +96,21 @@
                 <input id="projectNameInput" class="input" type="text" placeholder="Ví dụ: Bản tin truyện tranh tập 1" />
               </div>
               <div>
+                <label for="scriptLanguageSelect">Ngôn ngữ kịch bản &amp; giọng đọc thống nhất</label>
+                <select id="scriptLanguageSelect" class="select">
+                  <option value="ko">🇰🇷 Tiếng Hàn (한국어 · Korean)</option>
+                  <option value="ja">🇯🇵 Tiếng Nhật (日本語 · Japanese)</option>
+                  <option value="en">🇺🇸 Tiếng Anh (English)</option>
+                  <option value="vi">🇻🇳 Tiếng Việt (Vietnamese)</option>
+                </select>
+              </div>
+              <div>
                 <div class="label-row">
-                  <label for="scriptTextarea">Kịch bản (mỗi dòng là 1 ý cảnh hoặc ghi "Cảnh 1: ...")</label>
+                  <label for="scriptTextarea">Kịch bản (tự chia Khung cảnh · Lời thoại khớp 4s/6s/8s · Hoạt cảnh · Prompt Ảnh/Video)</label>
                   <span id="scriptStats" class="muted">0 từ</span>
                 </div>
-                <textarea id="scriptTextarea" class="textarea textarea-tall" placeholder="Nhập kịch bản câu chuyện của bạn tại đây..."></textarea>
+                <textarea id="scriptTextarea" class="textarea textarea-tall" placeholder="Dán kịch bản tự do (mỗi đoạn 1 ý) hoặc kịch bản có cấu trúc Cảnh 1: / Khung cảnh: / Lời thoại: / Hoạt cảnh:..."></textarea>
+                <p class="hint" style="margin-top:6px">Hỗ trợ cả <strong>văn xuôi tự do</strong> lẫn ghi chú <code>Khung cảnh:</code>, <code>Lời thoại:</code>, <code>Hoạt cảnh:</code> (hoặc <code>[Khung cảnh: ...]</code>). Chỉ phần lời thoại sạch được gửi cho giọng đọc Adam.</p>
               </div>
             </div>
           </div>
@@ -180,7 +190,7 @@
               </div>
 
               <button id="btnPlanScript" class="btn btn-primary btn-lg" type="button">
-                Phân Tích Kịch Bản → Tạo Phân Cảnh &amp; Prompt Tự Động
+                🎬 Phân Tích Kịch Bản → Tự Chia Khung Cảnh · Lời Thoại Khớp · Hoạt Cảnh &amp; Prompt
               </button>
               <button id="btnPlanAndRenderAll" class="btn btn-accent btn-lg" type="button">
                 🚀 Phân Tích Kịch Bản &amp; Render 1 Thể Lần Lượt Tất Cả Cảnh Luôn
@@ -273,6 +283,7 @@
             <button id="btnRenderAllOneShot" class="btn btn-primary btn-batch-hero" type="button">🚀 Render 1 Thể Tất Cả Các Cảnh (Chạy lần lượt)</button>
             <button id="btnStopBatchInline" class="btn btn-danger" type="button" hidden>⏹ Dừng Hàng Chờ</button>
             <button id="btnRerunAllOneShot" class="btn btn-secondary btn-sm" type="button" hidden>↻ Chạy lại tất cả</button>
+            <button id="btnReimaginePending" class="btn btn-secondary btn-sm" type="button" title="Tự sinh lại Khung cảnh, Hoạt cảnh &amp; bộ đôi Prompt Ảnh/Video cho các cảnh chưa tạo video">✨ Tối ưu Khung cảnh &amp; Prompt</button>
             <button id="btnGenAllKeyframes" class="btn btn-secondary btn-sm" type="button">1. Tạo tất cả ảnh</button>
             <button id="btnGenAllVideos" class="btn btn-secondary btn-sm" type="button">2. Tạo tất cả video</button>
           </div>
@@ -328,10 +339,20 @@
         <div class="stack">
           <div class="card">
             <div class="card-head">
-              <h2>Giọng đọc kể chuyện Adam (ElevenLabs từ phoma)</h2>
+              <h2>Giọng đọc kể chuyện thống nhất (ElevenLabs &amp; CapCut)</h2>
               <span class="badge badge-mascot">Khớp nhịp tự động</span>
             </div>
             <div class="card-body stack">
+              <div>
+                <label for="voiceLanguageSelect">Ngôn ngữ giọng đọc (đồng bộ 100% toàn bộ cảnh)</label>
+                <select id="voiceLanguageSelect" class="select">
+                  <option value="ko">🇰🇷 Tiếng Hàn (한국어 · ElevenLabs Korean)</option>
+                  <option value="ja">🇯🇵 Tiếng Nhật (日本語 · ElevenLabs Japanese)</option>
+                  <option value="en">🇺🇸 Tiếng Anh (English · ElevenLabs Adam &amp; US/UK)</option>
+                  <option value="vi">🇻🇳 Tiếng Việt (Giọng Việt chuẩn đồng nhất)</option>
+                </select>
+              </div>
+              <div id="voiceLangMismatchNotice" class="scene-notice" hidden></div>
               <div>
                 <label for="voiceSelect">Chọn giọng kể chuyện</label>
                 <div class="row-gap">
@@ -362,7 +383,7 @@
               </div>
 
               <button id="btnAssembleMaster" class="btn btn-primary btn-lg" type="button">
-                🎬 Ghép Thành 1 Video Lớn + Tự Tạo Giọng Đọc Adam Khớp Kịch Bản
+                🎬 Ghép Thành 1 Video Lớn + Tự Tạo Giọng Đọc Thống Nhất Khớp Kịch Bản
               </button>
             </div>
           </div>

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_ADAM_VOICE, resolveVoiceConfig, synthesizeSpeechToFile } from '../voice/adam-tts.mjs';
+import { DEFAULT_ADAM_VOICE, resolveVoiceForLanguage, synthesizeSpeechToFile } from '../voice/adam-tts.mjs';
+import { detectTextLanguage } from './script-planner.mjs';
 import { probeMedia, resolveMediaBinaries, runCommandBin } from './media-tools.mjs';
 
 export function buildAtempoChain(tempo) {
@@ -156,7 +157,6 @@ export async function assembleStoryMasterVideo({
   signal,
 }) {
   const { ffmpeg } = resolveMediaBinaries();
-  const chosenVoice = voiceConfig?.providerVoiceId ? voiceConfig : resolveVoiceConfig(project.settings?.voiceId);
   const aspectRatio = project.settings?.aspectRatio === '9:16' ? '9:16' : '16:9';
   const width = aspectRatio === '9:16' ? 720 : 1280;
   const height = aspectRatio === '9:16' ? 1280 : 720;
@@ -175,6 +175,15 @@ export async function assembleStoryMasterVideo({
   if (selectedScenes.length === 0) {
     throw new Error('Bạn chưa chọn video con nào để ghép.');
   }
+
+  const combinedNarration = selectedScenes.map((e) => e.scene.narrationText || '').join(' ').trim();
+  const detectedLang = combinedNarration ? detectTextLanguage(combinedNarration) : null;
+  const targetLang = syncOptions.language || project.settings?.language || detectedLang || 'en';
+  const effectiveLang =
+    detectedLang && ['ko', 'ja', 'vi'].includes(detectedLang) && detectedLang !== targetLang
+      ? detectedLang
+      : targetLang;
+  const chosenVoice = resolveVoiceForLanguage(voiceConfig?.id || project.settings?.voiceId, effectiveLang);
 
   fs.mkdirSync(paths.audio, { recursive: true });
   fs.mkdirSync(paths.exports, { recursive: true });

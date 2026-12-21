@@ -2,7 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_COMIC_WORLD_STYLE, DEFAULT_MASCOT_NARRATOR_STYLE } from './script-planner.mjs';
+import {
+  DEFAULT_COMIC_WORLD_STYLE,
+  DEFAULT_MASCOT_NARRATOR_STYLE,
+  detectTextLanguage,
+  ensureSceneDirectorFields,
+} from './script-planner.mjs';
+import { resolveVoiceForLanguage } from '../voice/adam-tts.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, '..', '..');
@@ -47,7 +53,8 @@ export function createDefaultSettings() {
     defaultNarratorSide: 'left',
     comicWorldStyle: DEFAULT_COMIC_WORLD_STYLE,
     mascotNarratorStyle: DEFAULT_MASCOT_NARRATOR_STYLE,
-    voiceId: 'elevenlabs:adam:pNInz6obpgDQGcFmaJgB',
+    language: 'vi',
+    voiceId: 'capcut:vi:BV075_streaming',
     syncMode: 'smart',
     minVoiceRate: 0.92,
     maxVoiceRate: 1.2,
@@ -164,9 +171,22 @@ export function getProject(id) {
     throw err;
   }
   const data = parseJsonSafe(fs.readFileSync(paths.metaFile, 'utf8'));
-  data.settings = { ...createDefaultSettings(), ...(data.settings || {}) };
+  const rawSettings = data.settings || {};
+  const sampleText = String(data.scriptText || data.scenes?.[0]?.narrationText || '').trim();
+  const inferredLang =
+    rawSettings.language ||
+    (String(rawSettings.voiceId || '').includes(':ko:')
+      ? 'ko'
+      : String(rawSettings.voiceId || '').includes(':ja:')
+        ? 'ja'
+        : sampleText
+          ? detectTextLanguage(sampleText)
+          : 'vi');
+  data.settings = { ...createDefaultSettings(), ...rawSettings, language: inferredLang };
+  data.settings.voiceId = resolveVoiceForLanguage(data.settings.voiceId, data.settings.language).id;
   data.customReferences = Array.isArray(data.customReferences) ? data.customReferences : [];
   data.scenes = Array.isArray(data.scenes) ? data.scenes : [];
+  ensureSceneDirectorFields(data.scenes, data.settings);
   return data;
 }
 

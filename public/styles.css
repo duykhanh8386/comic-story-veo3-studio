@@ -340,6 +340,24 @@ label { display: block; font-size: 12px; font-weight: 500; color: var(--muted); 
 .textarea { resize: vertical; line-height: 1.5; }
 .textarea-tall { min-height: 168px; }
 .textarea-sm { min-height: 76px; font-size: 12.5px; }
+.textarea-xs { min-height: 54px; font-size: 12.5px; }
+
+.director-field {
+  border-left: 3px solid var(--border-strong);
+  padding-left: 10px;
+}
+.director-field.is-setting { border-left-color: var(--primary); }
+.director-field.is-dialogue { border-left-color: var(--success); }
+.director-field.is-action { border-left-color: var(--accent); }
+.director-field-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  flex-wrap: wrap;
+}
+.director-field-head label { margin-bottom: 0; color: var(--text); font-weight: 600; font-size: 12px; }
 
 .hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
 .muted { color: var(--muted); font-size: 12.5px; }

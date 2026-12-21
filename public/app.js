@@ -50,6 +50,77 @@ function countWords(text) {
   return clean ? clean.split(/\s+/).length : 0;
 }
 
+function countSpokenChars(text) {
+  return String(text || '').replace(/[\s.,!?;:'"()\[\]{}…—–\-。！？、，「」『』・]/g, '').length;
+}
+
+function detectClientLanguage(text) {
+  const s = String(text || '');
+  if (/[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/.test(s)) return 'ko';
+  if (/[\u3040-\u30FF]/.test(s)) return 'ja';
+  if (/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(s)) return 'vi';
+  return 'en';
+}
+
+const LANG_NAMES = {
+  ko: '🇰🇷 Tiếng Hàn (한국어)',
+  ja: '🇯🇵 Tiếng Nhật (日本語)',
+  en: '🇺🇸 Tiếng Anh (English)',
+  vi: '🇻🇳 Tiếng Việt',
+};
+
+function estimateClientSpeech(text, clipDur = 8) {
+  const lang = detectClientLanguage(text);
+  const chars = countSpokenChars(text);
+  const words = countWords(text);
+  const units = lang === 'ko' || lang === 'ja' ? chars : words;
+  const rate = lang === 'ko' ? 5.6 : lang === 'ja' ? 6.8 : lang === 'vi' ? 2.85 : 2.6;
+  const estSec = units > 0 ? Math.round(Math.max(1.2, units / rate) * 10) / 10 : 0;
+  const unitLabel = lang === 'ko' || lang === 'ja' ? `${chars} ký tự` : `${words} từ`;
+  return { lang, units, chars, words, estSec, unitLabel, text: `${unitLabel} · ~${estSec}s / ${clipDur}s` };
+}
+
+function updateVoiceMismatchNotice(selectedLang) {
+  const noticeEl = $('voiceLangMismatchNotice');
+  if (!noticeEl) return;
+  const sample = (state.project?.scenes || []).map((s) => s.narrationText || '').join(' ').trim();
+  if (!sample) {
+    noticeEl.hidden = true;
+    return;
+  }
+  const detected = detectClientLanguage(sample);
+  if (detected !== selectedLang) {
+    noticeEl.hidden = false;
+    noticeEl.textContent = `⚠ Kịch bản hiện tại đang là ${LANG_NAMES[detected] || detected}, nhưng ngôn ngữ giọng đọc đang chọn ${LANG_NAMES[selectedLang] || selectedLang}. Khi ghép video lớn, hệ thống sẽ tự ưu tiên giọng khớp với ngôn ngữ kịch bản để tránh bị lẫn giọng.`;
+  } else {
+    noticeEl.hidden = true;
+  }
+}
+
+function populateVoiceSelectForLanguage(lang, preferredVoiceId = '') {
+  const targetLang = ['ko', 'ja', 'en', 'vi'].includes(lang) ? lang : 'en';
+  const scriptSel = $('scriptLanguageSelect');
+  const voiceSel = $('voiceLanguageSelect');
+  if (scriptSel) scriptSel.value = targetLang;
+  if (voiceSel) voiceSel.value = targetLang;
+
+  const filtered = (state.voices || []).filter((v) => v.language === targetLang);
+  const pool = filtered.length > 0 ? filtered : state.voices || [];
+  const select = $('voiceSelect');
+  if (!select) return;
+  select.innerHTML = pool
+    .map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.name)}</option>`)
+    .join('');
+
+  if (preferredVoiceId && pool.some((v) => v.id === preferredVoiceId)) {
+    select.value = preferredVoiceId;
+  } else {
+    const rec = pool.find((v) => v.recommended) || pool[0];
+    if (rec) select.value = rec.id;
+  }
+  updateVoiceMismatchNotice(targetLang);
+}
+
 function fmtSec(sec) {
   const n = Number(sec) || 0;
   return `${n.toFixed(1)}s`;
@@ -195,6 +266,7 @@ function collectSettingsFromUI() {
     defaultNarratorSide: $('defaultNarratorSide').value || 'left',
     comicWorldStyle: $('comicStyleTextarea').value.trim(),
     mascotNarratorStyle: $('mascotStyleTextarea').value.trim(),
+    language: $('voiceLanguageSelect')?.value || $('scriptLanguageSelect')?.value || 'vi',
     voiceId: $('voiceSelect').value || state.health?.adamVoice?.id,
     syncMode: $('syncModeSelect').value || 'smart',
     keepAmbientAudio: $('chkKeepAmbient').checked,
@@ -286,9 +358,8 @@ function renderProject() {
   $('comicStyleTextarea').value = s.comicWorldStyle || state.health?.defaults?.comicWorldStyle || '';
   $('mascotStyleTextarea').value = s.mascotNarratorStyle || state.health?.defaults?.mascotNarratorStyle || '';
 
-  if (s.voiceId && $('voiceSelect').querySelector(`option[value="${CSS.escape(s.voiceId)}"]`)) {
-    $('voiceSelect').value = s.voiceId;
-  }
+  const projLang = s.language || (p.scriptText ? detectClientLanguage(p.scriptText) : 'vi');
+  populateVoiceSelectForLanguage(projLang, s.voiceId);
   $('syncModeSelect').value = s.syncMode || 'smart';
   $('chkKeepAmbient').checked = Boolean(s.keepAmbientAudio);
   $('chkBurnSubs').checked = Boolean(s.burnSubtitles);
@@ -793,6 +864,7 @@ function renderScenes() {
 
   const modeOpts = state.health?.defaults?.narratorModes || [];
   const exprOpts = state.health?.defaults?.narratorExpressions || [];
+  const clipDur = state.project?.settings?.clipDurationSec || 8;
 
   container.innerHTML = scenes
     .map((scene) => {
@@ -802,6 +874,7 @@ function renderScenes() {
           <div class="scene-head">
             <div class="scene-title">
               <span class="scene-num">Cảnh ${scene.order}</span>
+              ${scene.shotLabel ? `<span class="badge" data-role="shot-label">${escapeHtml(scene.shotLabel)}</span>` : '<span class="badge" data-role="shot-label" hidden></span>'}
               <span data-role="status-badges" class="row-gap" style="flex-wrap:wrap">
                 ${statusBadgeHtml(scene)}
                 ${queueBadgeHtml(scene.id)}
@@ -820,9 +893,26 @@ function renderScenes() {
 
           <div class="scene-body">
             <div class="stack">
-              <div>
-                <label>Lời dẫn kịch bản (đọc bằng giọng Adam ElevenLabs)</label>
-                <textarea class="textarea textarea-sm" data-field="narrationText" data-scene="${scene.id}">${escapeHtml(scene.narrationText)}</textarea>
+              <div class="director-field is-setting">
+                <div class="director-field-head">
+                  <label>🖼 Khung cảnh &amp; Đạo cụ (chia Prompt vẽ Ảnh tĩnh)</label>
+                </div>
+                <textarea class="textarea textarea-xs" data-field="sceneSetting" data-scene="${scene.id}" placeholder="Mô tả bối cảnh, góc máy, ánh sáng, nhân vật &amp; đạo cụ tĩnh của cảnh...">${escapeHtml(scene.sceneSetting || '')}</textarea>
+              </div>
+
+              <div class="director-field is-dialogue">
+                <div class="director-field-head">
+                  <label>🎙 Lời thoại / Lời dẫn (khớp giọng đọc thống nhất)</label>
+                  <span class="muted" data-role="speech-meta">${escapeHtml(estimateClientSpeech(scene.narrationText, clipDur).text)}</span>
+                </div>
+                <textarea class="textarea textarea-xs" data-field="narrationText" data-scene="${scene.id}">${escapeHtml(scene.narrationText)}</textarea>
+              </div>
+
+              <div class="director-field is-action">
+                <div class="director-field-head">
+                  <label>🎬 Hoạt cảnh hình dung (chia Prompt vẽ Video Veo 3)</label>
+                </div>
+                <textarea class="textarea textarea-xs" data-field="sceneAction" data-scene="${scene.id}" placeholder="Mô tả hành động chuyển động, biểu cảm nhân vật, hiệu ứng &amp; góc quay của video ngắn...">${escapeHtml(scene.sceneAction || scene.visualNote || '')}</textarea>
               </div>
 
               <div class="scene-meta-row">
@@ -847,16 +937,17 @@ function renderScenes() {
                 </div>
               </div>
 
-              <div class="row-gap">
-                <button type="button" class="btn btn-ghost btn-sm" data-rebuild-prompt="${scene.id}">↻ Cập nhật lại Prompt theo lời dẫn &amp; tư thế</button>
+              <div class="row-gap" style="flex-wrap:wrap">
+                <button type="button" class="btn btn-secondary btn-sm" data-reimagine-scene="${scene.id}">✨ Tự hình dung lại từ Lời thoại</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-rebuild-prompt="${scene.id}">↻ Đồng bộ lại Prompt Ảnh &amp; Video</button>
               </div>
 
               <details class="prompt-box">
-                <summary>Prompt Ảnh Khung Hình (Ảnh 2 + Ảnh 3)</summary>
+                <summary>Prompt Vẽ Ảnh Khung Hình (theo Khung cảnh + Ảnh 2 + Ảnh 3)</summary>
                 <textarea class="textarea textarea-sm" data-field="imagePrompt" data-scene="${scene.id}">${escapeHtml(scene.imagePrompt)}</textarea>
               </details>
               <details class="prompt-box">
-                <summary>Prompt Video Ngắn Veo 3 (tự động lên từ ảnh khung hình)</summary>
+                <summary>Prompt Vẽ Video Ngắn Veo 3 (theo Hoạt cảnh + khớp nhịp lời thoại)</summary>
                 <textarea class="textarea textarea-sm" data-field="videoPrompt" data-scene="${scene.id}">${escapeHtml(scene.videoPrompt)}</textarea>
               </details>
 
@@ -902,7 +993,49 @@ function renderScenes() {
   updateBatchBarUI();
 }
 
+function updateSceneCardDirectorDOM(card, scene) {
+  if (!card || !scene) return;
+  const clipDur = state.project?.settings?.clipDurationSec || 8;
+  const shotEl = card.querySelector('[data-role="shot-label"]');
+  if (shotEl) {
+    if (scene.shotLabel) {
+      shotEl.textContent = scene.shotLabel;
+      shotEl.hidden = false;
+    } else {
+      shotEl.hidden = true;
+    }
+  }
+  const badgesEl = card.querySelector('[data-role="status-badges"]');
+  if (badgesEl) {
+    badgesEl.innerHTML = `${statusBadgeHtml(scene)} ${queueBadgeHtml(scene.id)} ${pacingBadgeHtml(scene)}`;
+  }
+  const metaEl = card.querySelector('[data-role="speech-meta"]');
+  if (metaEl) {
+    metaEl.textContent = estimateClientSpeech(scene.narrationText, clipDur).text;
+  }
+  for (const field of ['sceneSetting', 'sceneAction', 'imagePrompt', 'videoPrompt']) {
+    const ta = card.querySelector(`[data-field="${field}"]`);
+    if (ta && document.activeElement !== ta && scene[field] !== undefined) {
+      ta.value = scene[field];
+    }
+  }
+  const exprSel = card.querySelector('[data-field="narratorExpression"]');
+  if (exprSel && document.activeElement !== exprSel && scene.narratorExpression) {
+    exprSel.value = scene.narratorExpression;
+  }
+}
+
 function bindSceneEvents(container) {
+  container.querySelectorAll('textarea[data-field="narrationText"]').forEach((ta) => {
+    ta.addEventListener('input', () => {
+      const card = ta.closest('.scene-card');
+      const metaEl = card?.querySelector('[data-role="speech-meta"]');
+      if (!metaEl) return;
+      const clipDur = state.project?.settings?.clipDurationSec || 8;
+      metaEl.textContent = estimateClientSpeech(ta.value, clipDur).text;
+    });
+  });
+
   container.querySelectorAll('[data-field]').forEach((el) => {
     const evt = el.tagName === 'SELECT' ? 'change' : 'change';
     el.addEventListener(evt, async () => {
@@ -914,6 +1047,8 @@ function bindSceneEvents(container) {
           body: JSON.stringify({ [field]: el.value }),
         });
         state.project = res.project;
+        const updated = (state.project?.scenes || []).find((s) => s.id === sceneId);
+        updateSceneCardDirectorDOM(el.closest('.scene-card'), updated);
         if (['narrationText', 'narratorMode', 'narratorSide', 'narratorExpression'].includes(field)) {
           renderGalleryAndTimeline();
           updateTabCounters();
@@ -924,16 +1059,39 @@ function bindSceneEvents(container) {
     });
   });
 
+  container.querySelectorAll('[data-reimagine-scene]').forEach((btn) => {
+    btn.onclick = async () => {
+      const sceneId = btn.dataset.reimagineScene;
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/scenes/${sceneId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ reimagine: true }),
+        });
+        state.project = res.project;
+        const updated = (state.project?.scenes || []).find((s) => s.id === sceneId);
+        updateSceneCardDirectorDOM(btn.closest('.scene-card'), updated);
+        showToast('Đã tự hình dung lại Khung cảnh, Hoạt cảnh & đồng bộ Prompt Ảnh/Video!', 'ok');
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  });
+
   container.querySelectorAll('[data-rebuild-prompt]').forEach((btn) => {
     btn.onclick = async () => {
+      const sceneId = btn.dataset.rebuildPrompt;
       try {
-        const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/scenes/${btn.dataset.rebuildPrompt}`, {
+        const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/scenes/${sceneId}`, {
           method: 'PATCH',
           body: JSON.stringify({ rebuildPrompts: true }),
         });
         state.project = res.project;
-        renderScenes();
-        showToast('Đã cập nhật lại prompt ảnh và prompt video ngắn.', 'ok');
+        const updated = (state.project?.scenes || []).find((s) => s.id === sceneId);
+        updateSceneCardDirectorDOM(btn.closest('.scene-card'), updated);
+        showToast('Đã đồng bộ lại Prompt Vẽ Ảnh & Prompt Video Ngắn.', 'ok');
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -1566,14 +1724,38 @@ async function init() {
     showToast('Đã thêm tài khoản Veo 3 mới.', 'ok');
   };
 
-  $('btnLoadSample').onclick = () => {
-    $('scriptTextarea').value = state.health?.defaults?.sampleScript || '';
-    $('scriptStats').textContent = `${countWords($('scriptTextarea').value)} từ`;
+  $('scriptLanguageSelect').onchange = () => {
+    populateVoiceSelectForLanguage($('scriptLanguageSelect').value);
+    scheduleProjectSave();
+  };
+  $('voiceLanguageSelect').onchange = () => {
+    populateVoiceSelectForLanguage($('voiceLanguageSelect').value);
     scheduleProjectSave();
   };
 
+  $('btnLoadSample').onclick = () => {
+    const lang = $('scriptLanguageSelect')?.value || 'vi';
+    const sample =
+      state.health?.defaults?.sampleScripts?.[lang] ||
+      state.health?.defaults?.sampleScript ||
+      '';
+    $('scriptTextarea').value = sample;
+    const info = estimateClientSpeech(sample, 8);
+    $('scriptStats').textContent = info.unitLabel;
+    scheduleProjectSave();
+  };
+
+  function confirmReplanIfVideosExist() {
+    if ((state.project?.scenes || []).some((s) => s.videos?.length > 0)) {
+      return confirm(
+        'Dự án hiện đã có video đã render. Phân tích lại toàn bộ kịch bản từ đầu sẽ thay thế danh sách cảnh hiện tại (hoặc bạn có thể qua Bước 2 bấm "✨ Tối ưu Khung cảnh & Prompt" để giữ lại cảnh đã xong). Bạn vẫn muốn tạo lại từ đầu?',
+      );
+    }
+    return true;
+  }
+
   $('btnPlanScript').onclick = async () => {
-    if (!state.project) return;
+    if (!state.project || !confirmReplanIfVideosExist()) return;
     try {
       const settings = collectSettingsFromUI();
       const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/plan-script`, {
@@ -1581,11 +1763,14 @@ async function init() {
         body: JSON.stringify({ scriptText: $('scriptTextarea').value, settings }),
       });
       state.project = res.project;
-      renderScenes();
-      renderGalleryAndTimeline();
-      updateTabCounters();
+      renderProject();
       switchTab('storyboard');
-      showToast(`Đã phân tách thành ${state.project.scenes.length} phân cảnh và tự tạo prompt kép (Ảnh 2 + Ảnh 3)!`, 'ok');
+      const langLabel = LANG_NAMES[res.detectedLanguage] || res.detectedLanguage || '';
+      showToast(
+        `Đã tự chia ${state.project.scenes.length} cảnh (${langLabel ? `đồng bộ giọng ${langLabel}` : 'đầy đủ'}) gồm Khung cảnh · Lời thoại khớp · Hoạt cảnh & Prompt Ảnh/Video!`,
+        'ok',
+        4800,
+      );
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -1621,7 +1806,7 @@ async function init() {
   };
 
   $('btnPlanAndRenderAll').onclick = async () => {
-    if (!state.project) return;
+    if (!state.project || !confirmReplanIfVideosExist()) return;
     try {
       const settings = collectSettingsFromUI();
       const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/plan-script`, {
@@ -1629,13 +1814,30 @@ async function init() {
         body: JSON.stringify({ scriptText: $('scriptTextarea').value, settings }),
       });
       state.project = res.project;
-      renderScenes();
-      renderGalleryAndTimeline();
-      updateTabCounters();
+      renderProject();
       switchTab('storyboard');
       await enqueueScenes('one_shot', null, { onlyPending: false });
     } catch (err) {
       showToast(err.message, 'error');
+    }
+  };
+
+  $('btnReimaginePending').onclick = async () => {
+    if (!state.project || !(state.project.scenes?.length > 0)) return;
+    const btn = $('btnReimaginePending');
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/reimagine-scenes`, {
+        method: 'POST',
+        body: JSON.stringify({ onlyPending: true }),
+      });
+      state.project = res.project;
+      renderScenes();
+      showToast(`Đã tự sinh lại Khung cảnh, Hoạt cảnh & Prompt Ảnh/Video cho ${res.updatedCount} cảnh chưa xong (giữ nguyên cảnh đã có video)!`, 'ok', 4500);
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      btn.disabled = false;
     }
   };
 
@@ -1722,7 +1924,10 @@ async function init() {
     try {
       const res = await api('/api/voices/preview', {
         method: 'POST',
-        body: JSON.stringify({ voiceId: $('voiceSelect').value }),
+        body: JSON.stringify({
+          voiceId: $('voiceSelect').value,
+          language: $('voiceLanguageSelect').value,
+        }),
       });
       const aud = $('voicePreviewAudio');
       aud.src = res.url;
@@ -1738,6 +1943,7 @@ async function init() {
 
   $('btnAssembleMaster').onclick = () =>
     startJob(`/api/projects/${encodeURIComponent(state.project.id)}/jobs/assemble`, {
+      language: $('voiceLanguageSelect').value,
       voiceId: $('voiceSelect').value,
       syncMode: $('syncModeSelect').value,
       keepAmbientAudio: $('chkKeepAmbient').checked,
@@ -1772,10 +1978,7 @@ async function init() {
     }
     const voiceData = await api('/api/voices');
     state.voices = voiceData.voices || [];
-    $('voiceSelect').innerHTML = state.voices
-      .map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.name)}</option>`)
-      .join('');
-    $('voiceSelect').value = voiceData.defaultVoice?.id || state.voices[0]?.id || '';
+    populateVoiceSelectForLanguage('vi');
 
     await refreshAccounts();
     await loadProjects();

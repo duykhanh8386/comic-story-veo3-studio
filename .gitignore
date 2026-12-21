@@ -1,0 +1,10 @@
+/node_modules/
+/data/
+/bin/
+/dist/
+/release/
+/out/
+.env
+.env.*
+*.log
+*.tmp

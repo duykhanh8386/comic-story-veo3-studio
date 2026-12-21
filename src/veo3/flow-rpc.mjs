@@ -1,0 +1,404 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+
+export const FLOW_HOME_URL = 'https://flow.google.com/';
+export const FLOW_BATCH_PATH = '/_/AiSandboxAngularFrontend/data/batchexecute';
+
+const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+export const UUID_RE = new RegExp(`^${UUID_PATTERN}$`, 'i');
+const UUID_UPSAMPLED_RE = new RegExp(`^${UUID_PATTERN}(?:_upsampled)?$`, 'i');
+
+let rpcSeq = 0;
+
+function tryParseJson(text) {
+  if (typeof text !== 'string') return text;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+export function parseBatchExecuteFrames(text) {
+  const calls = [];
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line === ")]}'" || /^\d+$/.test(line)) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(parsed)) continue;
+    for (const entry of parsed) {
+      if (Array.isArray(entry) && entry[0] === 'wrb.fr' && typeof entry[1] === 'string') {
+        calls.push({
+          rpcId: entry[1],
+          payload: tryParseJson(entry[2]),
+          raw: entry,
+        });
+      }
+    }
+  }
+  return calls;
+}
+
+function findMatchingString(node, regex) {
+  if (typeof node === 'string' && regex.test(node)) return node;
+  if (!node || typeof node !== 'object') return null;
+  const list = Array.isArray(node) ? node : Object.values(node);
+  for (const item of list) {
+    const hit = findMatchingString(item, regex);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function extractUuids(node, { allowUpsampled = false } = {}) {
+  const out = [];
+  const seen = new Set();
+  const re = allowUpsampled ? UUID_UPSAMPLED_RE : UUID_RE;
+  const walk = (val) => {
+    if (typeof val === 'string' && re.test(val.trim())) {
+      const clean = val.trim();
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+      return;
+    }
+    if (!val || typeof val !== 'object') return;
+    (Array.isArray(val) ? val : Object.values(val)).forEach(walk);
+  };
+  walk(node);
+  return out;
+}
+
+export function findBatchRpcError(text, rpcId) {
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line === ")]}'" || /^\d+$/.test(line)) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(parsed)) continue;
+    const hit = parsed.find(
+      (item) => Array.isArray(item) && item[0] === 'wrb.fr' && item[1] === rpcId && item[2] === null && item[5],
+    );
+    if (!Array.isArray(hit)) continue;
+    const reason = findMatchingString(hit[5], /^PUBLIC_ERROR_[A-Z0-9_]+$/i);
+    const httpErr = parsed.find(
+      (item) => Array.isArray(item) && (item[0] === 'di' || item[0] === 'af.httprm') && typeof item[1] === 'number' && item[1] >= 400,
+    );
+    return {
+      status: Array.isArray(httpErr) ? httpErr[1] : undefined,
+      reason: reason || '',
+    };
+  }
+  return null;
+}
+
+export class FlowRpcError extends Error {
+  constructor(message, status, responseBody = '', rpcId = '') {
+    super(message);
+    this.status = status;
+    this.responseBody = responseBody;
+    this.rpcId = rpcId;
+  }
+}
+
+export function extractErrorReason(responseBody) {
+  const str = String(responseBody ?? '');
+  try {
+    const parsed = JSON.parse(str);
+    const details = parsed?.error?.details;
+    if (Array.isArray(details)) {
+      const r = details.find((d) => typeof d?.reason === 'string')?.reason;
+      if (r) return r;
+    }
+  } catch {
+    // ignore
+  }
+  return str.match(/PUBLIC_ERROR_[A-Z0-9_]+/i)?.[0] || '';
+}
+
+export function isAuthExpiredError(status, responseBody) {
+  if (status === 401) return true;
+  if (status !== 403) return false;
+  const lower = `${responseBody ?? ''}`.toLowerCase();
+  if (lower.includes('unusual_activity') || lower.includes('quota') || lower.includes('recaptcha')) return false;
+  return lower.includes('unauthorized') || lower.includes('login') || lower.includes('session');
+}
+
+export function isQuotaError(status, responseBody) {
+  const lower = `${responseBody ?? ''}`.toLowerCase();
+  return (
+    status === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota_reached') ||
+    lower.includes('too many requests')
+  );
+}
+
+export function formatFlowError(status, responseBody, modelLabel = '', isVideo = false) {
+  const reason = extractErrorReason(responseBody).toUpperCase();
+  if (reason === 'PUBLIC_ERROR_PROMINENT_PEOPLE_FILTER_FAILED') {
+    return 'Google Flow từ chối vì phát hiện nhân vật nổi tiếng trong ảnh hoặc prompt.';
+  }
+  if (reason === 'PUBLIC_ERROR_IP_INPUT_IMAGE') {
+    return 'Google Flow từ chối ảnh đầu vào do liên quan đến bản quyền / sở hữu trí tuệ.';
+  }
+  if (reason === 'PUBLIC_ERROR_UNSAFE_GENERATION' || reason === 'PUBLIC_ERROR_DANGER_FILTER') {
+    return 'Google Flow từ chối prompt/ảnh do bộ lọc an toàn nội dung. Hãy chỉnh lại mô tả.';
+  }
+  if (reason === 'PUBLIC_ERROR_MODEL_ACCESS_DENIED') {
+    return `Tài khoản hiện tại không có quyền dùng model ${modelLabel || 'đã chọn'}.`;
+  }
+  if (reason === 'PUBLIC_ERROR_USER_REQUESTS_THROTTLED' || reason === 'PUBLIC_ERROR_UNUSUAL_ACTIVITY_TOO_MUCH_TRAFFIC') {
+    return 'Gửi quá nhiều yêu cầu đến Google Flow. Hãy chờ ít phút rồi thử lại.';
+  }
+  if (reason === 'PUBLIC_ERROR_UNUSUAL_ACTIVITY') {
+    return 'Google Flow yêu cầu xác minh trong cửa sổ Chrome. Hãy mở Chrome kiểm tra trực tiếp.';
+  }
+  if (isAuthExpiredError(status, responseBody)) {
+    return 'Phiên đăng nhập Google Flow đã hết hạn. Vui lòng đăng nhập lại.';
+  }
+  if (isQuotaError(status, responseBody)) {
+    return isVideo
+      ? 'Veo 3 đã hết hạn mức/credit cho model này. Hãy chọn Veo 3.1 - Lite [Lower Priority] hoặc đổi tài khoản.'
+      : 'Google Flow tạm giới hạn lượt tạo ảnh. Hãy thử đổi model ảnh hoặc tài khoản.';
+  }
+  if (reason) return `Google Flow trả về mã lỗi: ${reason}`;
+  return `Lỗi Google Flow (HTTP ${status || 'unknown'}).`;
+}
+
+export function extractImageRows(payload) {
+  if (!Array.isArray(payload) || !Array.isArray(payload[0])) return [];
+  const seen = new Set();
+  const rows = [];
+  payload[0].forEach((entry, index) => {
+    if (!Array.isArray(entry) || !UUID_RE.test(String(entry[0] ?? ''))) return;
+    const mediaId = entry[0];
+    if (seen.has(mediaId)) return;
+    seen.add(mediaId);
+    const meta = entry[6];
+    const url = Array.isArray(meta) && Array.isArray(meta[0]) ? meta[0][13] : undefined;
+    rows.push({
+      index,
+      mediaId,
+      imageUrl: typeof url === 'string' && /^https?:\/\//.test(url) ? url : undefined,
+    });
+  });
+  return rows;
+}
+
+function extractResultRows(payload) {
+  if (!Array.isArray(payload)) return [];
+  if (Array.isArray(payload[3]) && payload[3].every(Array.isArray)) return payload[3];
+  if (Array.isArray(payload[2]) && payload[2].every(Array.isArray)) return payload[2];
+  return [];
+}
+
+async function readFlowWizParams(page) {
+  return page.evaluate(() => {
+    const wiz = window.WIZ_global_data || {};
+    const html = document.documentElement.innerHTML;
+    const lastBatch = performance
+      .getEntriesByType('resource')
+      .map((r) => r.name)
+      .filter((n) => n.includes('/data/batchexecute'))
+      .at(-1);
+    const params = lastBatch ? new URL(lastBatch).searchParams : new URLSearchParams();
+    const readKey = (key) => {
+      const val = wiz[key];
+      if (typeof val === 'string' || typeof val === 'number') return String(val);
+      return html.match(new RegExp(`"${key}"\\s*:\\s*"([^"]+)"`))?.[1] || '';
+    };
+    const findAt = () => {
+      const direct = readKey('SNlM0e');
+      if (direct) return direct;
+      const inputVal = document.querySelector('input[name="at"]')?.value?.trim();
+      if (inputVal) return inputVal;
+      const metaVal = document.querySelector('meta[name="at"],meta[property="at"]')?.content?.trim();
+      if (metaVal) return metaVal;
+      return html.match(/AIQ-[A-Za-z0-9._:-]+:\d+/)?.[0] || '';
+    };
+    return {
+      buildLabel: readKey('cfb2h') || params.get('bl') || '',
+      fSid: readKey('FdrFJe') || params.get('f.sid') || '',
+      at: findAt(),
+      hl: params.get('hl') || 'en-GB',
+      reqId: Number(params.get('_reqid')) || Math.floor(Date.now() % 1e8),
+    };
+  });
+}
+
+export async function callFlowRpcOnPage(page, { rpcId, payload, sourcePath = '/', signal }) {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const wiz = await readFlowWizParams(page);
+  if (!wiz.buildLabel) {
+    throw new Error('Chưa đọc được thông tin phiên làm việc trên trang Google Flow. Hãy tải lại tab Chrome.');
+  }
+  const reqId = wiz.reqId + 100_000 + ((rpcSeq += 1) % 10_000);
+  const rawRes = await page.evaluate(
+    async ({ batchPath, rpcId: id, rpcPayload, sourcePath: sp, wizParams, flowReqId }) => {
+      const url = new URL(batchPath, location.origin);
+      url.searchParams.set('rpcids', id);
+      url.searchParams.set('source-path', sp);
+      url.searchParams.set('bl', wizParams.buildLabel);
+      if (wizParams.fSid) url.searchParams.set('f.sid', wizParams.fSid);
+      url.searchParams.set('hl', wizParams.hl);
+      url.searchParams.set('_reqid', String(flowReqId));
+      url.searchParams.set('rt', 'c');
+
+      const body = new URLSearchParams();
+      body.set('f.req', JSON.stringify([[[id, JSON.stringify(rpcPayload), null, 'generic']]]));
+      if (wizParams.at) body.set('at', wizParams.at);
+
+      const res = await fetch(url.toString(), {
+        method: 'POST',
+        credentials: 'include',
+        referrer: new URL(sp, location.origin).toString(),
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'x-same-domain': '1',
+        },
+        body,
+      });
+      return `${res.status}\n${await res.text()}`;
+    },
+    { batchPath: FLOW_BATCH_PATH, rpcId, rpcPayload: payload, sourcePath, wizParams: wiz, flowReqId: reqId },
+  );
+
+  const nl = rawRes.indexOf('\n');
+  const status = Number(rawRes.slice(0, nl)) || 0;
+  const text = nl >= 0 ? rawRes.slice(nl + 1) : rawRes;
+  const calls = parseBatchExecuteFrames(text);
+  return { status, text, calls };
+}
+
+export async function createFlowProject(page, title = 'Comic Story Studio', signal) {
+  let lastStatus = 0;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const res = await callFlowRpcOnPage(page, {
+      rpcId: 'jHPbke',
+      payload: ['projects/*', [null, [title]], [null, 22]],
+      signal,
+    });
+    lastStatus = res.status;
+    if (res.status >= 400) {
+      throw new FlowRpcError(`Không tạo được project trên Google Flow (HTTP ${res.status})`, res.status, res.text, 'jHPbke');
+    }
+    const payload = res.calls.find((c) => c.rpcId === 'jHPbke')?.payload;
+    const projectId = extractUuids(payload)[0];
+    if (projectId) return projectId;
+    await new Promise((r) => setTimeout(r, attempt * 600));
+  }
+  throw new Error(`Google Flow không trả về project ID (HTTP ${lastStatus}).`);
+}
+
+export async function checkFlowVideoStatus({ page, projectId, mediaId, signal }) {
+  const res = await callFlowRpcOnPage(page, {
+    rpcId: 'jwpduf',
+    sourcePath: `/project/${projectId}`,
+    payload: [null, null, [[mediaId]]],
+    signal,
+  });
+  if (res.status >= 400) {
+    throw new FlowRpcError(`Không kiểm tra được trạng thái video (HTTP ${res.status})`, res.status, res.text, 'jwpduf');
+  }
+  const payload = res.calls.find((c) => c.rpcId === 'jwpduf')?.payload;
+  const row = extractResultRows(payload)[0];
+  const ids = extractUuids(payload, { allowUpsampled: true });
+  const resolvedMediaId = (row && UUID_UPSAMPLED_RE.test(String(row[0] ?? '')) ? row[0] : ids[0]) || mediaId;
+  const resolvedProjectId = (row && UUID_RE.test(String(row[1] ?? '')) ? row[1] : projectId) || projectId;
+  const resolvedWorkflowId = row && UUID_RE.test(String(row[2] ?? '')) ? row[2] : '';
+
+  const statusGroup = row && Array.isArray(row[5]) ? row[5][8] : null;
+  const code = Array.isArray(statusGroup) && typeof statusGroup[0] === 'number' ? statusGroup[0] : undefined;
+  const state = code === 3 ? 'success' : code === 4 || code === 5 ? 'failed' : 'pending';
+  const failReason =
+    state === 'failed' && Array.isArray(statusGroup) && Array.isArray(statusGroup[1])
+      ? String(statusGroup[1][1] || '')
+      : '';
+
+  return {
+    state,
+    mediaId: resolvedMediaId,
+    projectId: resolvedProjectId,
+    workflowId: resolvedWorkflowId,
+    statusCode: code,
+    failureReason: /^PUBLIC_ERROR_[A-Z0-9_]+$/.test(failReason) ? failReason : '',
+    payload,
+  };
+}
+
+export async function fetchFlowAssetDetail({ page, projectId, mediaId, signal }) {
+  const res = await callFlowRpcOnPage(page, {
+    rpcId: 'as29s',
+    sourcePath: `/project/${projectId}`,
+    payload: [mediaId],
+    signal,
+  });
+  if (res.status >= 400) {
+    throw new FlowRpcError(`Không lấy được chi tiết media (HTTP ${res.status})`, res.status, res.text, 'as29s');
+  }
+  const payload = res.calls.find((c) => c.rpcId === 'as29s')?.payload;
+  const videoUrl = findMatchingString(
+    payload,
+    new RegExp(`^https?:\\/\\/flow-content\\.google\\/video\\/${UUID_PATTERN}(?:_upsampled)?`, 'i'),
+  );
+  const imageUrl = findMatchingString(
+    payload,
+    new RegExp(`^https?:\\/\\/flow-content\\.google\\/image\\/${UUID_PATTERN}(?:_upsampled)?`, 'i'),
+  );
+  const row = extractResultRows(payload)[0];
+  return {
+    mediaId: (row && UUID_UPSAMPLED_RE.test(String(row[0] ?? '')) ? row[0] : mediaId) || mediaId,
+    projectId: (row && UUID_RE.test(String(row[1] ?? '')) ? row[1] : projectId) || projectId,
+    workflowId: row && UUID_RE.test(String(row[2] ?? '')) ? row[2] : '',
+    imageUrl: imageUrl || undefined,
+    videoUrl: videoUrl || undefined,
+    payload,
+  };
+}
+
+export async function downloadMediaBufferFromFlowPage(page, mediaUrl, signal) {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const ua = await page.evaluate(() => navigator.userAgent).catch(() => '');
+  const direct = await fetch(mediaUrl, {
+    headers: { Referer: FLOW_HOME_URL, ...(ua ? { 'User-Agent': ua } : {}) },
+    signal,
+  }).catch(() => null);
+  if (direct?.ok) {
+    return Buffer.from(await direct.arrayBuffer());
+  }
+
+  const dataUrl = await page.evaluate(async (url) => {
+    const r = await fetch(url, { credentials: 'include' });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const blob = await r.blob();
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
+      reader.readAsDataURL(blob);
+    });
+  }, mediaUrl);
+  const idx = dataUrl.indexOf(',');
+  return Buffer.from(idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl, 'base64');
+}
+
+export function writeBufferAtomically(destPath, buffer) {
+  const tmp = `${destPath}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, buffer);
+    fs.renameSync(tmp, destPath);
+  } finally {
+    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+  }
+}

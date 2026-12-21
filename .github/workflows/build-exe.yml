@@ -1,0 +1,82 @@
+name: Build Windows EXE & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Bundle FFmpeg & FFprobe binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'bin' | Out-Null
+          $ffCmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
+          $fpCmd = Get-Command ffprobe -ErrorAction SilentlyContinue
+          if (-not $ffCmd -or -not $fpCmd) {
+            choco install ffmpeg -y --no-progress
+            $ffCmd = Get-Command ffmpeg -ErrorAction Stop
+            $fpCmd = Get-Command ffprobe -ErrorAction Stop
+          }
+          Copy-Item -Force $ffCmd.Source 'bin\ffmpeg.exe'
+          Copy-Item -Force $fpCmd.Source 'bin\ffprobe.exe'
+          $ffDir = Split-Path $ffCmd.Source -Parent
+          Get-ChildItem $ffDir -Filter '*.dll' -ErrorAction SilentlyContinue | Copy-Item -Destination 'bin\' -Force
+          Get-ChildItem 'bin' | Select-Object Name, Length
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Smoke check server module
+        run: node -e "import('./src/server.mjs').then(() => console.log('Server module load OK'))"
+
+      - name: Package Windows EXE (Portable & Setup)
+        run: npx electron-builder --win --x64 --publish never
+
+      - name: List built EXE files
+        shell: pwsh
+        run: |
+          Get-ChildItem 'dist' -Filter '*.exe' | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length / 1MB, 1)}}
+
+      - name: Upload EXE Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Comic-Story-Veo3-Studio-Windows-EXE
+          path: |
+            dist/Comic-Story-Veo3-Studio-Portable-*.exe
+            dist/Comic-Story-Veo3-Studio-Setup-*.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with EXE binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Comic Story Veo 3 Studio v1.0.0 (Windows EXE)
+          body: |
+            ## Comic Story Veo 3 Studio v1.0.0 — Windows 64-bit
+            - **Bản Portable chạy ngay không cần cài đặt:** `Comic-Story-Veo3-Studio-Portable-1.0.0.exe`
+            - **Bản Setup cài đặt (tạo icon Desktop & Start Menu):** `Comic-Story-Veo3-Studio-Setup-1.0.0.exe`
+            - Đã tích hợp sẵn `ffmpeg.exe` + `ffprobe.exe`, bộ ảnh tham chiếu (Ảnh 2 & Ảnh 3) và giọng đọc **Adam (ElevenLabs)**.
+            - Yêu cầu máy Windows 10/11 64-bit có cài trình duyệt **Google Chrome** để đăng nhập Google Flow / Veo 3.
+          files: |
+            dist/Comic-Story-Veo3-Studio-Portable-*.exe
+            dist/Comic-Story-Veo3-Studio-Setup-*.exe
+          draft: false
+          prerelease: false

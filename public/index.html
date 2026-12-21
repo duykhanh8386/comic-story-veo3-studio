@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Phoma · Comic Story Veo 3 Studio</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">P3</div>
+      <div>
+        <h1>Comic Story Veo 3 Studio</h1>
+        <p class="subtitle">Truyện tranh vẽ tay · Mascot Mori · Veo 3.1 Lite · Giọng đọc Adam (ElevenLabs)</p>
+      </div>
+    </div>
+
+    <div class="project-bar">
+      <label class="sr-only" for="projectSelect">Chọn dự án</label>
+      <select id="projectSelect" class="select-compact"></select>
+      <button id="btnNewProject" class="btn btn-secondary" type="button">+ Dự án mới</button>
+      <button id="btnDeleteProject" class="btn btn-ghost btn-icon" type="button" title="Xóa dự án hiện tại" aria-label="Xóa dự án">🗑</button>
+    </div>
+
+    <div class="topbar-right">
+      <button id="btnOpenAccounts" class="account-pill" type="button">
+        <span class="dot" id="accountDot"></span>
+        <span id="accountPillText">Tài khoản Veo 3</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Live background job bar -->
+  <div id="jobBanner" class="job-banner" hidden>
+    <div class="job-banner-info">
+      <span class="spinner" id="jobSpinner"></span>
+      <span id="jobMessage">Đang xử lý...</span>
+    </div>
+    <div class="job-banner-right">
+      <div class="progress-track"><div class="progress-fill" id="jobProgressFill"></div></div>
+      <span class="job-pct" id="jobPct">0%</span>
+      <button id="btnCancelJob" class="btn btn-danger btn-sm" type="button">Dừng</button>
+    </div>
+  </div>
+
+  <!-- Toast notifications -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <!-- 3-Stage Workflow Tabs (matching the user's exact workflow) -->
+  <nav class="step-tabs" role="tablist" aria-label="Quy trình sản xuất video">
+    <button class="step-tab active" role="tab" aria-selected="true" data-tab="script" type="button">
+      <span class="step-num">1</span>
+      <span class="step-label">
+        <strong>Kịch Bản &amp; Chất Liệu Tham Chiếu</strong>
+        <small>Ảnh 2 (truyện tranh) + Ảnh 3 (Mascot Mori)</small>
+      </span>
+    </button>
+    <button class="step-tab" role="tab" aria-selected="false" data-tab="storyboard" type="button">
+      <span class="step-num">2</span>
+      <span class="step-label">
+        <strong>Ảnh Khung Hình → Video Ngắn Veo 3</strong>
+        <small id="tabStoryboardMeta">0 phân cảnh</small>
+      </span>
+    </button>
+    <button class="step-tab" role="tab" aria-selected="false" data-tab="assemble" type="button">
+      <span class="step-num">3</span>
+      <span class="step-label">
+        <strong>Chọn Ghép Video Lớn &amp; Giọng Adam</strong>
+        <small id="tabAssembleMeta">0 clip đã chọn</small>
+      </span>
+    </button>
+  </nav>
+
+  <main class="workspace">
+    <!-- TAB 1: Script & Dual References -->
+    <section id="panel-script" class="tab-panel active" role="tabpanel">
+      <div class="grid-2col">
+        <!-- Left: Script + Veo 3 Settings (matching Uploaded Image 1) -->
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <h2>Tên dự án &amp; Kịch bản kể chuyện</h2>
+              <button id="btnLoadSample" class="btn btn-ghost btn-sm" type="button">Nạp kịch bản mẫu</button>
+            </div>
+            <div class="card-body stack">
+              <div>
+                <label for="projectNameInput">Tên dự án</label>
+                <input id="projectNameInput" class="input" type="text" placeholder="Ví dụ: Bản tin truyện tranh tập 1" />
+              </div>
+              <div>
+                <div class="label-row">
+                  <label for="scriptTextarea">Kịch bản (mỗi dòng là 1 ý cảnh hoặc ghi "Cảnh 1: ...")</label>
+                  <span id="scriptStats" class="muted">0 từ</span>
+                </div>
+                <textarea id="scriptTextarea" class="textarea textarea-tall" placeholder="Nhập kịch bản câu chuyện của bạn tại đây..."></textarea>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Cấu hình Google Flow / Veo 3 (theo Ảnh 1)</h2>
+              <span class="badge badge-free">Mặc định: 0 tín dụng</span>
+            </div>
+            <div class="card-body stack">
+              <div class="form-grid-2">
+                <div>
+                  <label>Chế độ Video</label>
+                  <div class="seg-group" id="segVideoSubMode">
+                    <button type="button" data-value="frames" class="seg-btn active">Khung hình</button>
+                    <button type="button" data-value="ingredients" class="seg-btn">Thành phần</button>
+                  </div>
+                </div>
+                <div>
+                  <label>Tỉ lệ khung hình</label>
+                  <div class="seg-group" id="segAspectRatio">
+                    <button type="button" data-value="16:9" class="seg-btn active">16:9 Ngang</button>
+                    <button type="button" data-value="9:16" class="seg-btn">9:16 Dọc</button>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label for="videoModelSelect">Model Video Veo 3</label>
+                <select id="videoModelSelect" class="select">
+                  <option value="lite_low_priority">Veo 3.1 - Lite [Lower Priority] · 0 tín dụng (Khuyên dùng)</option>
+                  <option value="lite">Veo 3.1 - Lite</option>
+                  <option value="fast">Veo 3.1 - Fast</option>
+                  <option value="quality">Veo 3.1 - Quality</option>
+                </select>
+              </div>
+
+              <div class="form-grid-2">
+                <div>
+                  <label>Thời lượng mỗi video ngắn</label>
+                  <div class="seg-group" id="segDuration">
+                    <button type="button" data-value="4" class="seg-btn">4 giây</button>
+                    <button type="button" data-value="6" class="seg-btn">6 giây</button>
+                    <button type="button" data-value="8" class="seg-btn active">8 giây</button>
+                  </div>
+                </div>
+                <div>
+                  <label>Số video ngắn tạo ra / cảnh</label>
+                  <div class="seg-group" id="segVideoCount">
+                    <button type="button" data-value="1" class="seg-btn">x1</button>
+                    <button type="button" data-value="2" class="seg-btn">x2</button>
+                    <button type="button" data-value="3" class="seg-btn">x3</button>
+                    <button type="button" data-value="4" class="seg-btn active">x4</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div>
+                  <label for="imageModelSelect">Model tạo ảnh khung hình</label>
+                  <select id="imageModelSelect" class="select">
+                    <option value="Nano Banana Pro">Nano Banana Pro</option>
+                    <option value="Nano Banana 2.1">Nano Banana 2.1</option>
+                    <option value="Nano Banana 2 Lite">Nano Banana 2 Lite</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Số ảnh khung hình / cảnh</label>
+                  <div class="seg-group" id="segImageCount">
+                    <button type="button" data-value="1" class="seg-btn">x1</button>
+                    <button type="button" data-value="2" class="seg-btn active">x2</button>
+                    <button type="button" data-value="3" class="seg-btn">x3</button>
+                    <button type="button" data-value="4" class="seg-btn">x4</button>
+                  </div>
+                </div>
+              </div>
+
+              <button id="btnPlanScript" class="btn btn-primary btn-lg" type="button">
+                Phân Tích Kịch Bản → Tạo Phân Cảnh &amp; Prompt Tự Động
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Dual Visual Reference Cards (Image 2 & Image 3) -->
+        <div class="stack">
+          <div class="card ref-card ref-comic">
+            <div class="card-head">
+              <h2>Tham chiếu 1 · Thế giới truyện tranh &amp; Item (Ảnh 2)</h2>
+              <label class="switch-label">
+                <input id="chkAttachComicRef" type="checkbox" checked />
+                <span>Đính kèm lên Flow</span>
+              </label>
+            </div>
+            <div class="card-body ref-body">
+              <img src="/references/ref-comic-world.jpg" alt="Chất liệu truyện tranh vẽ tay tham chiếu (Ảnh 2)" class="ref-thumb zoomable" data-caption="Tham chiếu 1 (Ảnh 2): Chất liệu nhân vật và item truyện tranh vẽ tay" />
+              <div class="ref-controls">
+                <p class="hint">Dùng làm chất liệu cho <strong>nhân vật chính, đạo cụ (item) và bối cảnh truyện tranh vẽ tay</strong> trong từng cảnh kể chuyện.</p>
+                <label for="comicStyleTextarea">Mô tả chất liệu truyện tranh (tự động đưa vào prompt)</label>
+                <textarea id="comicStyleTextarea" class="textarea textarea-sm"></textarea>
+              </div>
+            </div>
+          </div>
+
+          <div class="card ref-card ref-mascot">
+            <div class="card-head">
+              <h2>Tham chiếu 2 · Mascot Mori đứng/đi bộ góc (Ảnh 3)</h2>
+              <label class="switch-label">
+                <input id="chkAttachMascotRef" type="checkbox" checked />
+                <span>Đính kèm lên Flow</span>
+              </label>
+            </div>
+            <div class="card-body ref-body">
+              <img src="/references/ref-narrator-mascot.jpg" alt="Chất liệu Mascot Mori giấy cắt lớp (Ảnh 3)" class="ref-thumb zoomable" data-caption="Tham chiếu 2 (Ảnh 3): Mascot Mori kể chuyện góc màn hình" />
+              <div class="ref-controls">
+                <p class="hint">Dùng làm chất liệu cho <strong>nhân vật kể chuyện đứng ở góc hoặc đi bộ ở góc khung hình</strong> (chất liệu giấy cắt lớp chibi).</p>
+                <div class="form-grid-2">
+                  <div>
+                    <label for="defaultNarratorMode">Tư thế kể chuyện mặc định</label>
+                    <select id="defaultNarratorMode" class="select">
+                      <option value="alternate">Luân phiên (Đứng góc / Đi bộ góc)</option>
+                      <option value="corner_stand">Luôn đứng ở góc kể chuyện</option>
+                      <option value="corner_walk">Luôn đi bộ ở góc kể chuyện</option>
+                      <option value="mascot_focus">Tập trung Mascot thuyết minh</option>
+                      <option value="story_only">Chỉ cảnh truyện tranh</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="defaultNarratorSide">Vị trí góc</label>
+                    <select id="defaultNarratorSide" class="select">
+                      <option value="left">Góc trái dưới</option>
+                      <option value="right">Góc phải dưới</option>
+                      <option value="alternate">Đổi trái / phải luân phiên</option>
+                    </select>
+                  </div>
+                </div>
+                <label for="mascotStyleTextarea">Mô tả nhân vật Mascot Mori</label>
+                <textarea id="mascotStyleTextarea" class="textarea textarea-sm"></textarea>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Ảnh tham chiếu bổ sung (tuỳ chọn)</h2>
+              <label class="btn btn-secondary btn-sm file-btn">
+                + Thêm ảnh
+                <input id="customRefUpload" type="file" accept="image/*" hidden />
+              </label>
+            </div>
+            <div class="card-body">
+              <div id="customRefsList" class="custom-refs-list">
+                <span class="muted">Chưa có ảnh bổ sung. 2 ảnh tham chiếu mặc định (Ảnh 2 &amp; Ảnh 3) đã sẵn sàng.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Storyboard (Keyframes -> Short Videos) -->
+    <section id="panel-storyboard" class="tab-panel" role="tabpanel">
+      <div class="action-bar">
+        <div class="action-bar-left">
+          <button id="btnGenAllKeyframes" class="btn btn-secondary" type="button">1. Tạo Tất Cả Ảnh Khung Hình</button>
+          <button id="btnGenAllVideos" class="btn btn-secondary" type="button">2. Tự Prompt &amp; Tạo Tất Cả Video Ngắn</button>
+          <button id="btnAutoPipeline" class="btn btn-primary" type="button">⚡ Chạy Tự Động Toàn Bộ (Ảnh → Video Ngắn)</button>
+        </div>
+        <div class="action-bar-right">
+          <button id="btnAddScene" class="btn btn-ghost btn-sm" type="button">+ Thêm cảnh</button>
+          <button id="btnGoToAssemble" class="btn btn-accent" type="button">Sang Bước 3: Chọn Ghép Video Lớn →</button>
+        </div>
+      </div>
+
+      <div id="storyboardEmpty" class="empty-state">
+        <h3>Chưa có phân cảnh nào</h3>
+        <p>Quay lại Bước 1, nhập kịch bản câu chuyện và bấm <strong>"Phân Tích Kịch Bản → Tạo Phân Cảnh &amp; Prompt Tự Động"</strong>.</p>
+      </div>
+
+      <div id="scenesContainer" class="scenes-list"></div>
+    </section>
+
+    <!-- TAB 3: Gallery Selection & Final Merge with ElevenLabs Adam -->
+    <section id="panel-assemble" class="tab-panel" role="tabpanel">
+      <div class="assemble-layout">
+        <!-- Left: All Short Videos Matrix for Selection -->
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <h2>Tất cả Video Ngắn đã tạo — Chọn clip ghép thành Video Lớn</h2>
+              <div class="row-gap">
+                <button id="btnAutoPickFirst" class="btn btn-ghost btn-sm" type="button">Chọn nhanh clip #1 mỗi cảnh</button>
+                <span id="selectionSummaryBadge" class="badge">0 clip đã chọn</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <div id="galleryContainer" class="gallery-scenes"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Timeline ghép nối dự kiến</h2>
+              <span id="timelineTotalEst" class="muted">0.0 giây</span>
+            </div>
+            <div class="card-body">
+              <div id="timelineStrip" class="timeline-strip">
+                <span class="muted">Hãy click chọn các video ngắn ở phía trên để đưa vào timeline.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Adam ElevenLabs Narration & Sync Controls + Master Player -->
+        <div class="stack">
+          <div class="card">
+            <div class="card-head">
+              <h2>Giọng đọc kể chuyện Adam (ElevenLabs từ phoma)</h2>
+              <span class="badge badge-mascot">Khớp nhịp tự động</span>
+            </div>
+            <div class="card-body stack">
+              <div>
+                <label for="voiceSelect">Chọn giọng kể chuyện</label>
+                <div class="row-gap">
+                  <select id="voiceSelect" class="select"></select>
+                  <button id="btnPreviewVoice" class="btn btn-secondary" type="button">🔊 Nghe thử</button>
+                </div>
+                <audio id="voicePreviewAudio" controls hidden class="audio-player-compact"></audio>
+              </div>
+
+              <div>
+                <label for="syncModeSelect">Chế độ khớp giọng đọc &amp; khung hình từng video con</label>
+                <select id="syncModeSelect" class="select">
+                  <option value="smart">Đồng bộ thông minh (Khuyên dùng) — Giữ giọng Adam tự nhiên 0.92x–1.20x &amp; tự co giãn mượt video con</option>
+                  <option value="preserve_video">Giữ nguyên độ dài gốc từng video con — Căn nghỉ / tốc độ theo từng clip</option>
+                </select>
+                <p class="hint">Hệ thống tự cắt khoảng lặng thừa, sau đó căn chỉnh tốc độ giọng đọc Adam và khung hình từng video con để <strong>không bị chậm quá hay nhanh quá</strong>.</p>
+              </div>
+
+              <div class="checkbox-stack">
+                <label class="switch-label">
+                  <input id="chkKeepAmbient" type="checkbox" />
+                  <span>Giữ nhẹ âm thanh nền gốc của Veo (14%) bên dưới giọng Adam</span>
+                </label>
+                <label class="switch-label">
+                  <input id="chkBurnSubs" type="checkbox" />
+                  <span>Chèn cứng phụ đề trực tiếp lên hình Video Lớn</span>
+                </label>
+              </div>
+
+              <button id="btnAssembleMaster" class="btn btn-primary btn-lg" type="button">
+                🎬 Ghép Thành 1 Video Lớn + Tự Tạo Giọng Đọc Adam Khớp Kịch Bản
+              </button>
+            </div>
+          </div>
+
+          <div class="card" id="masterOutputCard" hidden>
+            <div class="card-head">
+              <h2>Kết quả Video Lớn hoàn chỉnh</h2>
+              <span id="masterOutputBadge" class="badge badge-success">Hoàn tất</span>
+            </div>
+            <div class="card-body stack">
+              <video id="masterVideoPlayer" controls class="master-video"></video>
+              <div>
+                <label>File giọng đọc Adam đã đồng bộ (.MP3)</label>
+                <audio id="masterAudioPlayer" controls class="audio-player-full"></audio>
+              </div>
+              <div class="download-row">
+                <a id="dlMasterVideo" class="btn btn-primary btn-sm" download>⬇ Tải Video Lớn (.MP4)</a>
+                <a id="dlMasterAudio" class="btn btn-secondary btn-sm" download>⬇ Tải Giọng Adam (.MP3)</a>
+                <a id="dlMasterSrt" class="btn btn-secondary btn-sm" download>⬇ Tải Phụ Đề (.SRT)</a>
+                <button id="btnOpenMasterFolder" class="btn btn-ghost btn-sm" type="button">📁 Mở thư mục</button>
+              </div>
+              <div>
+                <h3>Bảng đối chiếu khớp nhịp từng cảnh</h3>
+                <div class="table-wrap">
+                  <table class="sync-table">
+                    <thead>
+                      <tr>
+                        <th>Cảnh</th>
+                        <th>Video gốc</th>
+                        <th>Giọng Adam gốc</th>
+                        <th>Tốc độ đọc</th>
+                        <th>Co giãn video</th>
+                        <th>Khung giờ</th>
+                      </tr>
+                    </thead>
+                    <tbody id="syncReportBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Account Manager Modal -->
+  <dialog id="accountDialog" class="modal">
+    <div class="modal-head">
+      <h2>Quản lý Tài khoản Google Flow / Veo 3</h2>
+      <button type="button" class="btn btn-ghost btn-icon" data-close-dialog="accountDialog" aria-label="Đóng">✕</button>
+    </div>
+    <div class="modal-body stack">
+      <p class="hint">Ứng dụng tái sử dụng trực tiếp hồ sơ Chrome đăng nhập Google Flow có sẵn trong thư mục <code>phoma</code>. Nếu phiên hết hạn hoặc Google yêu cầu xác minh, hãy bấm <strong>Mở Chrome Đăng Nhập</strong> để thao tác trực tiếp.</p>
+      <div id="accountsList" class="accounts-list"></div>
+      <div class="row-gap">
+        <input id="newAccountName" class="input" type="text" placeholder="Tên tài khoản mới (ví dụ: Veo3 3)" />
+        <button id="btnAddAccount" class="btn btn-secondary" type="button">+ Thêm tài khoản</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- New Project Modal -->
+  <dialog id="newProjectDialog" class="modal modal-sm">
+    <div class="modal-head">
+      <h2>Tạo dự án mới</h2>
+      <button type="button" class="btn btn-ghost btn-icon" data-close-dialog="newProjectDialog" aria-label="Đóng">✕</button>
+    </div>
+    <form method="dialog" id="newProjectForm" class="modal-body stack">
+      <div>
+        <label for="newProjectNameInput">Tên dự án</label>
+        <input id="newProjectNameInput" class="input" type="text" required placeholder="Truyện tranh tập mới..." />
+      </div>
+      <div class="row-end">
+        <button type="button" class="btn btn-ghost" data-close-dialog="newProjectDialog">Hủy</button>
+        <button type="submit" class="btn btn-primary">Tạo dự án</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Image Preview Modal -->
+  <dialog id="mediaPreviewDialog" class="modal modal-wide">
+    <div class="modal-head">
+      <h2 id="mediaPreviewTitle">Xem ảnh</h2>
+      <button type="button" class="btn btn-ghost btn-icon" data-close-dialog="mediaPreviewDialog" aria-label="Đóng">✕</button>
+    </div>
+    <div class="modal-body center-box">
+      <img id="mediaPreviewImg" alt="" class="preview-full-img" />
+    </div>
+  </dialog>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

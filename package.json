@@ -1,0 +1,75 @@
+{
+  "name": "comic-story-veo3-studio",
+  "version": "1.0.0",
+  "description": "Standalone hand-drawn comic storytelling app/web with Google Flow Veo 3.1 Lite & ElevenLabs Adam narration sync",
+  "author": "Duy Khanh <khanhcho752@gmail.com>",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.mjs",
+  "scripts": {
+    "start": "node electron/start.mjs",
+    "web": "node src/server.mjs",
+    "dist:win": "electron-builder --win --x64 --publish never"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "express": "^5.2.1",
+    "multer": "^2.1.1",
+    "puppeteer-core": "^24.40.0"
+  },
+  "devDependencies": {
+    "electron": "41.1.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.duykhanh.comicstoryveo3studio",
+    "productName": "Comic Story Veo 3 Studio",
+    "asar": false,
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "public/**/*",
+      "assets/**/*",
+      "app.ico",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "bin",
+        "to": "bin",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "app.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "Comic-Story-Veo3-Studio-Portable-${version}.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "Comic-Story-Veo3-Studio-Setup-${version}.exe"
+    }
+  }
+}

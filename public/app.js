@@ -330,6 +330,7 @@ function collectSettingsFromUI() {
     language: $('voiceLanguageSelect')?.value || $('scriptLanguageSelect')?.value || 'vi',
     voiceId: $('voiceSelect').value || state.health?.adamVoice?.id,
     syncMode: $('syncModeSelect').value || 'smart',
+    outputResolution: $('outputResolutionSelect')?.value || '1080p',
     keepAmbientAudio: $('chkKeepAmbient').checked,
     burnSubtitles: $('chkBurnSubs').checked,
   };
@@ -422,6 +423,7 @@ function renderProject() {
   const projLang = s.language || (p.scriptText ? detectClientLanguage(p.scriptText) : 'vi');
   populateVoiceSelectForLanguage(projLang, s.voiceId);
   $('syncModeSelect').value = s.syncMode || 'smart';
+  if ($('outputResolutionSelect')) $('outputResolutionSelect').value = s.outputResolution || '1080p';
   $('chkKeepAmbient').checked = Boolean(s.keepAmbientAudio);
   $('chkBurnSubs').checked = Boolean(s.burnSubtitles);
 
@@ -1357,7 +1359,25 @@ function renderMasterOutput() {
   $('dlMasterVideo').href = projectFileUrl(state.project.id, 'exports', out.masterVideoFile, true);
   $('dlMasterAudio').href = projectFileUrl(state.project.id, 'exports', out.masterAudioFile, true);
   $('dlMasterSrt').href = projectFileUrl(state.project.id, 'exports', out.srtFile, true);
-  $('masterOutputBadge').textContent = `${fmtSec(out.totalDurationSec)} · ${out.width}×${out.height}`;
+  const maxDim = Math.max(Number(out.width) || 0, Number(out.height) || 0);
+  const resLabel = maxDim >= 2500 ? '2K QHD' : maxDim >= 1900 ? 'Full HD 1080p' : 'HD 720p';
+  $('masterOutputBadge').textContent = `${fmtSec(out.totalDurationSec)} · ${out.width}×${out.height} (${resLabel})`;
+
+  const upBtn = $('btnUpscaleMaster1080p');
+  if (upBtn) {
+    const selectedRes = $('outputResolutionSelect')?.value || '1080p';
+    const targetTier = selectedRes === '1440p' ? '1440p' : '1080p';
+    const targetMax = targetTier === '1440p' ? 2560 : 1920;
+    upBtn.hidden = !(maxDim > 0 && maxDim < targetMax);
+    upBtn.textContent =
+      targetTier === '1440p'
+        ? '✨ Nâng nhanh Video này lên 2K 1440p'
+        : '✨ Nâng nhanh Video này lên 1080p Full HD';
+    upBtn.onclick = () =>
+      startJob(`/api/projects/${encodeURIComponent(state.project.id)}/jobs/upscale-master`, {
+        outputResolution: targetTier,
+      });
+  }
 
   const body = $('syncReportBody');
   body.innerHTML = (out.sceneTimings || [])
@@ -1756,6 +1776,7 @@ async function init() {
     'mascotStyleTextarea',
     'voiceSelect',
     'syncModeSelect',
+    'outputResolutionSelect',
     'chkKeepAmbient',
     'chkBurnSubs',
   ]) {
@@ -1763,7 +1784,10 @@ async function init() {
       if (id === 'scriptTextarea') $('scriptStats').textContent = `${countWords($('scriptTextarea').value)} từ`;
       scheduleProjectSave();
     });
-    $(id).addEventListener('change', scheduleProjectSave);
+    $(id).addEventListener('change', () => {
+      if (id === 'outputResolutionSelect') renderMasterOutput();
+      scheduleProjectSave();
+    });
   }
 
   $('projectSelect').onchange = () => openProject($('projectSelect').value);
@@ -2062,6 +2086,7 @@ async function init() {
       language: $('voiceLanguageSelect').value,
       voiceId: $('voiceSelect').value,
       syncMode: $('syncModeSelect').value,
+      outputResolution: $('outputResolutionSelect')?.value || '1080p',
       keepAmbientAudio: $('chkKeepAmbient').checked,
       burnSubtitles: $('chkBurnSubs').checked,
     });

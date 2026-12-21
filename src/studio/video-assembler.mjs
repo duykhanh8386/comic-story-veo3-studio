@@ -131,11 +131,52 @@ async function runWithConcurrency(items, limit, worker) {
   return results;
 }
 
-async function concatRawSceneClips(clipPaths, outPath, width, height, signal, { keepAudio = false } = {}) {
+export function resolveOutputDimensions(aspectRatio = '16:9', resolutionTier = '1080p') {
+  const isVertical = aspectRatio === '9:16';
+  const raw = String(resolutionTier || '1080p').toLowerCase().trim();
+  if (raw === '1440p' || raw === '2k') {
+    return {
+      tier: '1440p',
+      label: '2K 1440p',
+      width: isVertical ? 1440 : 2560,
+      height: isVertical ? 2560 : 1440,
+      sharpen: true,
+      crf: '18',
+    };
+  }
+  if (raw === '720p' || raw === 'hd') {
+    return {
+      tier: '720p',
+      label: 'HD 720p',
+      width: isVertical ? 720 : 1280,
+      height: isVertical ? 1280 : 720,
+      sharpen: false,
+      crf: '20',
+    };
+  }
+  return {
+    tier: '1080p',
+    label: 'Full HD 1080p',
+    width: isVertical ? 1080 : 1920,
+    height: isVertical ? 1920 : 1080,
+    sharpen: true,
+    crf: '18',
+  };
+}
+
+async function concatRawSceneClips(clipPaths, outPath, width, height, signal, { keepAudio = false, sharpen = false, crf = '18' } = {}) {
   if (clipPaths.length === 1) return clipPaths[0];
   const { ffmpeg } = resolveMediaBinaries();
   const tmpDir = path.dirname(outPath);
   const normFiles = [];
+  const scaleFilters = [
+    `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`,
+    `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`,
+    ...(sharpen ? ['unsharp=5:5:0.55:5:5:0.0'] : []),
+    'setsar=1',
+    'fps=30',
+    'format=yuv420p',
+  ].join(',');
   for (let i = 0; i < clipPaths.length; i++) {
     const info = await probeMedia(clipPaths[i], signal);
     const segOut = path.join(tmpDir, `pre_norm_${i}.mp4`);
@@ -144,11 +185,11 @@ async function concatRawSceneClips(clipPaths, outPath, width, height, signal, { 
     if (!useSourceAudio) args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
     args.push(
       '-vf',
-      `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=30,format=yuv420p`,
+      scaleFilters,
       '-map', '0:v:0',
       '-map', useSourceAudio ? '0:a:0' : '1:a:0',
       '-shortest',
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', crf,
       '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
       segOut,
     );
@@ -171,8 +212,11 @@ export async function assembleStoryMasterVideo({
 }) {
   const { ffmpeg } = resolveMediaBinaries();
   const aspectRatio = project.settings?.aspectRatio === '9:16' ? '9:16' : '16:9';
-  const width = aspectRatio === '9:16' ? 720 : 1280;
-  const height = aspectRatio === '9:16' ? 1280 : 720;
+  const resSpec = resolveOutputDimensions(
+    aspectRatio,
+    syncOptions.outputResolution || project.settings?.outputResolution || '1080p',
+  );
+  const { width, height } = resSpec;
 
   const selectedScenes = (project.scenes || [])
     .slice()
@@ -275,7 +319,7 @@ export async function assembleStoryMasterVideo({
         width,
         height,
         signal,
-        { keepAudio: keepAmbientAudio },
+        { keepAudio: keepAmbientAudio, sharpen: resSpec.sharpen, crf: resSpec.crf },
       );
       const videoInfo = await probeMedia(rawSceneVideo, signal);
       const syncPlan = computeSceneSyncPlan({
@@ -291,8 +335,9 @@ export async function assembleStoryMasterVideo({
 
       const segPath = path.join(workDir, `segment_${String(i + 1).padStart(3, '0')}.mp4`);
       const vf = [
-        `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
+        `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`,
         `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`,
+        ...(resSpec.sharpen ? ['unsharp=5:5:0.55:5:5:0.0'] : []),
         'setsar=1',
         `setpts=${syncPlan.videoStretch.toFixed(6)}*PTS`,
         'fps=30',
@@ -337,7 +382,7 @@ export async function assembleStoryMasterVideo({
 
       args.push(
         '-t', syncPlan.finalSceneSec.toFixed(3),
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', resSpec.crf,
         '-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2',
         '-movflags', '+faststart',
         segPath,
@@ -407,11 +452,11 @@ export async function assembleStoryMasterVideo({
         [
           '-v', 'error', '-nostdin', '-y', '-i', rawMasterPath,
           '-vf', `subtitles=${localSrtName}:charenc=UTF-8:force_style='FontName=${subFont},FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=28'`,
-          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', resSpec.crf,
           '-c:a', 'copy', '-movflags', '+faststart',
           masterVideoPath,
         ],
-        { cwd: workDir, signal },
+        { cwd: workDir, signal, timeoutMs: 1_200_000 },
       );
     } else {
       fs.copyFileSync(rawMasterPath, masterVideoPath);
@@ -433,6 +478,7 @@ export async function assembleStoryMasterVideo({
       voiceId: chosenVoice.id,
       voiceName: chosenVoice.name,
       syncMode,
+      outputResolution: resSpec.tier,
       width: masterInfo.width || width,
       height: masterInfo.height || height,
       totalDurationSec: Math.round((masterInfo.duration || runningStartSec) * 1000) / 1000,
@@ -446,4 +492,82 @@ export async function assembleStoryMasterVideo({
       // ignore
     }
   }
+}
+
+export async function upscaleExistingMasterVideo({
+  project,
+  paths,
+  outputResolution = '1080p',
+  onProgress,
+  signal,
+}) {
+  const { ffmpeg } = resolveMediaBinaries();
+  const prev = project?.masterOutput;
+  const candidate = prev?.masterVideoPath
+    ? prev.masterVideoPath
+    : prev?.masterVideoFile
+      ? path.join(paths.exports, path.basename(prev.masterVideoFile))
+      : '';
+  if (!candidate || !fs.existsSync(candidate)) {
+    throw new Error('Không tìm thấy file Video Lớn hiện có để nâng cấp độ phân giải.');
+  }
+
+  const srcInfo = await probeMedia(candidate, signal);
+  const aspectRatio =
+    srcInfo.height > srcInfo.width
+      ? '9:16'
+      : project?.settings?.aspectRatio === '9:16' && !srcInfo.width
+        ? '9:16'
+        : '16:9';
+  const resSpec = resolveOutputDimensions(aspectRatio, outputResolution);
+
+  fs.mkdirSync(paths.exports, { recursive: true });
+  const ts = Date.now();
+  const masterVideoFile = `story_master_${resSpec.tier}_${ts}.mp4`;
+  const masterVideoPath = path.join(paths.exports, masterVideoFile);
+
+  onProgress?.({
+    step: 'upscale',
+    progress: 15,
+    message: `Đang nâng cấp Video Lớn lên ${resSpec.label} (${resSpec.width}×${resSpec.height}) với bộ lọc làm nét Lanczos...`,
+  });
+
+  const vf = [
+    `scale=${resSpec.width}:${resSpec.height}:flags=lanczos:force_original_aspect_ratio=decrease`,
+    `pad=${resSpec.width}:${resSpec.height}:(ow-iw)/2:(oh-ih)/2:color=black`,
+    ...(resSpec.sharpen ? ['unsharp=5:5:0.55:5:5:0.0'] : []),
+    'setsar=1',
+    'format=yuv420p',
+  ].join(',');
+
+  await runCommandBin(
+    ffmpeg,
+    [
+      '-v', 'error', '-nostdin', '-y', '-i', candidate,
+      '-vf', vf,
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', resSpec.crf,
+      '-c:a', 'copy',
+      '-movflags', '+faststart',
+      masterVideoPath,
+    ],
+    { signal, timeoutMs: 1_200_000 },
+  );
+
+  onProgress?.({
+    step: 'probe',
+    progress: 92,
+    message: 'Đang kiểm tra chất lượng video đầu ra...',
+  });
+
+  const info = await probeMedia(masterVideoPath, signal);
+  return {
+    ...prev,
+    masterVideoFile,
+    masterVideoPath,
+    outputResolution: resSpec.tier,
+    width: info.width || resSpec.width,
+    height: info.height || resSpec.height,
+    totalDurationSec: Math.round((info.duration || prev?.totalDurationSec || 0) * 1000) / 1000,
+    upscaledAt: new Date().toISOString(),
+  };
 }

@@ -48,7 +48,7 @@ import {
 } from './studio/story-store.mjs';
 import { createRenderQueue } from './studio/render-queue.mjs';
 import { translateTextsBatch } from './studio/translator.mjs';
-import { assembleStoryMasterVideo } from './studio/video-assembler.mjs';
+import { assembleStoryMasterVideo, upscaleExistingMasterVideo } from './studio/video-assembler.mjs';
 import { applyLatestUpdate, checkLatestUpdate, getLocalVersionInfo } from './updater.mjs';
 import {
   DEFAULT_ADAM_VOICE,
@@ -763,6 +763,7 @@ function buildApp() {
       const voiceConfig = resolveVoiceForLanguage(req.body?.voiceId || p.settings?.voiceId, requestedLang);
       const syncOptions = {
         language: requestedLang,
+        outputResolution: req.body?.outputResolution || p.settings?.outputResolution || '1080p',
         syncMode: req.body?.syncMode || p.settings?.syncMode || 'smart',
         minVoiceRate: req.body?.minVoiceRate ?? p.settings?.minVoiceRate ?? 0.92,
         maxVoiceRate: req.body?.maxVoiceRate ?? p.settings?.maxVoiceRate ?? 1.2,
@@ -772,6 +773,7 @@ function buildApp() {
       };
       updateProject(p.id, (proj) => {
         proj.settings.language = requestedLang;
+        proj.settings.outputResolution = syncOptions.outputResolution;
         proj.settings.voiceId = voiceConfig.id;
         proj.settings.syncMode = syncOptions.syncMode;
         proj.settings.keepAmbientAudio = syncOptions.keepAmbientAudio;
@@ -795,12 +797,52 @@ function buildApp() {
           job.status = 'done';
           job.progress = 100;
           job.result = masterOutput;
-          jobStore.pushLog(job, `Ghép thành công Video Lớn (${masterOutput.totalDurationSec.toFixed(1)}s) kèm giọng ${voiceConfig.name}!`);
+          jobStore.pushLog(job, `Ghép thành công Video Lớn ${masterOutput.width}×${masterOutput.height} (${masterOutput.totalDurationSec.toFixed(1)}s) kèm giọng ${voiceConfig.name}!`);
         })
         .catch((err) => {
           job.status = err?.name === 'AbortError' ? 'cancelled' : 'failed';
           job.error = err?.name === 'AbortError' ? null : err.message;
           jobStore.pushLog(job, err?.name === 'AbortError' ? 'Đã dừng.' : `Lỗi ghép video: ${err.message}`);
+        });
+    } catch (err) {
+      res.status(err.status || 400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/projects/:id/jobs/upscale-master', (req, res) => {
+    try {
+      const p = getProject(req.params.id);
+      const paths = getProjectPaths(p.id);
+      if (!p.masterOutput?.masterVideoFile) {
+        return res.status(400).json({ error: 'Chưa có Video Lớn để nâng cấp độ phân giải.' });
+      }
+      const outputResolution = req.body?.outputResolution || '1080p';
+      const job = jobStore.create({ projectId: p.id, type: 'upscale_master', total: 100 });
+      res.status(202).json({ job: jobStore.publicView(job) });
+      upscaleExistingMasterVideo({
+        project: getProject(p.id),
+        paths,
+        outputResolution,
+        signal: job._controller.signal,
+        onProgress: ({ message, progress }) => {
+          jobStore.pushLog(job, message);
+          if (typeof progress === 'number') job.progress = progress;
+        },
+      })
+        .then((masterOutput) => {
+          updateProject(p.id, (proj) => {
+            proj.masterOutput = masterOutput;
+            proj.settings.outputResolution = masterOutput.outputResolution;
+          });
+          job.status = 'done';
+          job.progress = 100;
+          job.result = masterOutput;
+          jobStore.pushLog(job, `Đã nâng cấp Video Lớn lên ${masterOutput.width}×${masterOutput.height} sắc nét!`);
+        })
+        .catch((err) => {
+          job.status = err?.name === 'AbortError' ? 'cancelled' : 'failed';
+          job.error = err?.name === 'AbortError' ? null : err.message;
+          jobStore.pushLog(job, err?.name === 'AbortError' ? 'Đã dừng.' : `Lỗi nâng cấp video: ${err.message}`);
         });
     } catch (err) {
       res.status(err.status || 400).json({ error: err.message });

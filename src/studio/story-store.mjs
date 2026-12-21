@@ -60,6 +60,7 @@ export function createDefaultSettings() {
     maxVoiceRate: 1.2,
     maxVideoSpeedup: 1.25,
     keepAmbientAudio: false,
+    outputResolution: '1080p',
     includeSrt: true,
     burnSubtitles: false,
   };

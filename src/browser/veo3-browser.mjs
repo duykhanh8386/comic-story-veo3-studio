@@ -33,6 +33,10 @@ function findChromeExecutable() {
   throw new Error('Không tìm thấy Google Chrome trên máy. Vui lòng cài Google Chrome hoặc đặt biến CHROME_PATH.');
 }
 
+function parseJsonSafe(raw) {
+  return JSON.parse(String(raw ?? '').replace(/^\uFEFF/, ''));
+}
+
 function readAccountsStore() {
   fs.mkdirSync(ACCOUNTS_DIR, { recursive: true });
   if (!fs.existsSync(ACCOUNTS_FILE)) {
@@ -55,7 +59,7 @@ function readAccountsStore() {
     writeAccountsStore(initial);
     return initial;
   }
-  const raw = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'));
+  const raw = parseJsonSafe(fs.readFileSync(ACCOUNTS_FILE, 'utf8'));
   const accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
   let changed = false;
   for (const acc of accounts) {
@@ -176,7 +180,7 @@ export function isLoginRedirectUrl(url) {
 function clearCrashedFlag(filePath) {
   try {
     if (!fs.existsSync(filePath)) return;
-    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const data = parseJsonSafe(fs.readFileSync(filePath, 'utf8'));
     if (!data || typeof data !== 'object') return;
     data.profile = data.profile && typeof data.profile === 'object' ? data.profile : {};
     let dirty = false;
@@ -286,6 +290,7 @@ async function launchOrConnect(accountId, { visible = true } = {}) {
     port,
     process: child,
     browser,
+    flowPage: null,
     busy: Promise.resolve(),
   };
   browser.once('disconnected', () => {
@@ -295,6 +300,35 @@ async function launchOrConnect(accountId, { visible = true } = {}) {
   });
   sessions.set(accountId, session);
   return session;
+}
+
+export async function getOrReuseFlowPage(sessionOrBrowser, flowProjectId = '') {
+  const isSession = Boolean(sessionOrBrowser && sessionOrBrowser.browser);
+  const browser = isSession ? sessionOrBrowser.browser : sessionOrBrowser;
+
+  if (isSession && sessionOrBrowser.flowPage && !sessionOrBrowser.flowPage.isClosed()) {
+    const cachedUrl = sessionOrBrowser.flowPage.url();
+    if (isFlowDomain(cachedUrl) && (!flowProjectId || cachedUrl.includes(flowProjectId))) {
+      return sessionOrBrowser.flowPage;
+    }
+  }
+
+  const pages = await browser.pages();
+  let page = null;
+  if (flowProjectId) {
+    page = pages.find((p) => !p.isClosed() && isFlowDomain(p.url()) && p.url().includes(flowProjectId)) || null;
+  }
+  if (!page) {
+    page =
+      pages.find((p) => !p.isClosed() && isFlowDomain(p.url())) ||
+      pages.find((p) => !p.isClosed() && p.url() === 'about:blank') ||
+      (await browser.newPage());
+  }
+
+  if (isSession) {
+    sessionOrBrowser.flowPage = page;
+  }
+  return page;
 }
 
 export async function openAccountLoginWindow(accountId) {
@@ -389,10 +423,16 @@ export async function acquireVeo3Worker(accountId, { signal } = {}) {
   return {
     account: session.account,
     browser: session.browser,
+    session,
+    getFlowPage: (flowProjectId = '') => getOrReuseFlowPage(session, flowProjectId),
     release: async () => {
       releaseLock();
     },
   };
+}
+
+export async function acquirePersistentVeo3Session(accountId, { signal } = {}) {
+  return acquireVeo3Worker(accountId, { signal });
 }
 
 export async function closeAccountBrowser(accountId) {

@@ -102,6 +102,10 @@ function atomicWriteJson(filePath, data) {
   }
 }
 
+function parseJsonSafe(raw) {
+  return JSON.parse(String(raw ?? '').replace(/^\uFEFF/, ''));
+}
+
 export function listProjects() {
   ensureRoot();
   const entries = fs.readdirSync(PROJECTS_ROOT, { withFileTypes: true });
@@ -111,7 +115,7 @@ export function listProjects() {
     const metaFile = path.join(PROJECTS_ROOT, entry.name, 'project.json');
     if (!fs.existsSync(metaFile)) continue;
     try {
-      const data = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+      const data = parseJsonSafe(fs.readFileSync(metaFile, 'utf8'));
       projects.push({
         id: data.id,
         name: data.name,
@@ -159,7 +163,7 @@ export function getProject(id) {
     err.status = 404;
     throw err;
   }
-  const data = JSON.parse(fs.readFileSync(paths.metaFile, 'utf8'));
+  const data = parseJsonSafe(fs.readFileSync(paths.metaFile, 'utf8'));
   data.settings = { ...createDefaultSettings(), ...(data.settings || {}) };
   data.customReferences = Array.isArray(data.customReferences) ? data.customReferences : [];
   data.scenes = Array.isArray(data.scenes) ? data.scenes : [];

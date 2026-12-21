@@ -24,6 +24,10 @@
     </div>
 
     <div class="topbar-right">
+      <button id="btnOpenUpdater" class="updater-pill" type="button" title="Kiểm tra &amp; cập nhật tool theo commit mới nhất trên GitHub">
+        <span class="dot" id="updateDot"></span>
+        <span id="updaterPillText">🔄 Cập nhật Tool</span>
+      </button>
       <button id="btnOpenAccounts" class="account-pill" type="button">
         <span class="dot" id="accountDot"></span>
         <span id="accountPillText">Tài khoản Veo 3</span>
@@ -31,17 +35,20 @@
     </div>
   </header>
 
-  <!-- Live background job bar -->
+  <!-- Live background job & FIFO queue bar -->
   <div id="jobBanner" class="job-banner" hidden>
-    <div class="job-banner-info">
-      <span class="spinner" id="jobSpinner"></span>
-      <span id="jobMessage">Đang xử lý...</span>
+    <div class="job-banner-top">
+      <div class="job-banner-info">
+        <span class="spinner" id="jobSpinner"></span>
+        <span id="jobMessage">Đang xử lý...</span>
+      </div>
+      <div class="job-banner-right">
+        <div class="progress-track"><div class="progress-fill" id="jobProgressFill"></div></div>
+        <span class="job-pct" id="jobPct">0%</span>
+        <button id="btnCancelJob" class="btn btn-danger btn-sm" type="button">Dừng tất cả</button>
+      </div>
     </div>
-    <div class="job-banner-right">
-      <div class="progress-track"><div class="progress-fill" id="jobProgressFill"></div></div>
-      <span class="job-pct" id="jobPct">0%</span>
-      <button id="btnCancelJob" class="btn btn-danger btn-sm" type="button">Dừng</button>
-    </div>
+    <div id="queueChipsStrip" class="queue-chips-strip" hidden></div>
   </div>
 
   <!-- Toast notifications -->
@@ -155,6 +162,7 @@
                 <div>
                   <label for="imageModelSelect">Model tạo ảnh khung hình</label>
                   <select id="imageModelSelect" class="select">
+                    <option value="Nano Banana 3">Nano Banana 3 (Mới nhất)</option>
                     <option value="Nano Banana Pro">Nano Banana Pro</option>
                     <option value="Nano Banana 2.1">Nano Banana 2.1</option>
                     <option value="Nano Banana 2 Lite">Nano Banana 2 Lite</option>
@@ -256,11 +264,11 @@
 
     <!-- TAB 2: Storyboard (Keyframes -> Short Videos) -->
     <section id="panel-storyboard" class="tab-panel" role="tabpanel">
-      <div class="action-bar">
+      <div class="action-bar action-bar-sticky">
         <div class="action-bar-left">
-          <button id="btnGenAllKeyframes" class="btn btn-secondary" type="button">1. Tạo Tất Cả Ảnh Khung Hình</button>
-          <button id="btnGenAllVideos" class="btn btn-secondary" type="button">2. Tự Prompt &amp; Tạo Tất Cả Video Ngắn</button>
-          <button id="btnAutoPipeline" class="btn btn-primary" type="button">⚡ Chạy Tự Động Toàn Bộ (Ảnh → Video Ngắn)</button>
+          <button id="btnRenderAllOneShot" class="btn btn-primary" type="button">⚡ Render 1 Thể Toàn Bộ (Ảnh → Tự Tham Chiếu → Video)</button>
+          <button id="btnGenAllKeyframes" class="btn btn-secondary" type="button">1. Tạo Tất Cả Ảnh</button>
+          <button id="btnGenAllVideos" class="btn btn-secondary" type="button">2. Tạo Tất Cả Video Ngắn</button>
         </div>
         <div class="action-bar-right">
           <button id="btnAddScene" class="btn btn-ghost btn-sm" type="button">+ Thêm cảnh</button>
@@ -426,14 +434,50 @@
     </form>
   </dialog>
 
-  <!-- Image Preview Modal -->
+  <!-- Updater Modal -->
+  <dialog id="updaterDialog" class="modal">
+    <div class="modal-head">
+      <h2>Cập nhật Comic Story Veo 3 Studio (GitHub Commit)</h2>
+      <button type="button" class="btn btn-ghost btn-icon" data-close-dialog="updaterDialog" aria-label="Đóng">✕</button>
+    </div>
+    <div class="modal-body stack">
+      <div class="updater-grid">
+        <div class="updater-box">
+          <small>Phiên bản / Commit hiện tại</small>
+          <strong id="updLocalVersion">Đang kiểm tra...</strong>
+          <code id="updLocalSha">—</code>
+          <span id="updLocalMsg" class="muted"></span>
+        </div>
+        <div class="updater-box updater-remote">
+          <small>Commit mới nhất trên GitHub (main)</small>
+          <strong id="updRemoteStatus">Đang kết nối GitHub...</strong>
+          <code id="updRemoteSha">—</code>
+          <span id="updRemoteMsg" class="muted"></span>
+        </div>
+      </div>
+      <div id="updReleaseLinks" class="download-row" hidden></div>
+      <div id="updFeedback" class="scene-notice" hidden></div>
+      <div class="row-end">
+        <button id="btnCheckUpdateAgain" type="button" class="btn btn-secondary">↻ Kiểm tra lại</button>
+        <button id="btnApplyUpdate" type="button" class="btn btn-primary" disabled>⚡ Cập nhật ngay lên Commit mới nhất</button>
+      </div>
+      <p class="hint">Khi cập nhật, toàn bộ <strong>dự án, video đã tạo và phiên đăng nhập Chrome Google Flow</strong> được giữ nguyên 100%.</p>
+    </div>
+  </dialog>
+
+  <!-- Image & Video Preview Modal -->
   <dialog id="mediaPreviewDialog" class="modal modal-wide">
     <div class="modal-head">
-      <h2 id="mediaPreviewTitle">Xem ảnh</h2>
+      <h2 id="mediaPreviewTitle">Xem trước</h2>
       <button type="button" class="btn btn-ghost btn-icon" data-close-dialog="mediaPreviewDialog" aria-label="Đóng">✕</button>
     </div>
-    <div class="modal-body center-box">
+    <div class="modal-body stack center-box">
       <img id="mediaPreviewImg" alt="" class="preview-full-img" />
+      <video id="mediaPreviewVideo" controls playsinline class="preview-full-video" hidden></video>
+      <div id="mediaPreviewActions" class="row-gap" hidden>
+        <button id="btnModalToggleSelectVid" type="button" class="btn btn-primary btn-sm">✓ Chọn ghép Video Lớn</button>
+        <a id="btnModalDownloadVid" class="btn btn-secondary btn-sm" download>⬇ Tải MP4 về máy</a>
+      </div>
     </div>
   </dialog>
 

@@ -41,6 +41,28 @@ jobs:
           Get-ChildItem $ffDir -Filter '*.dll' -ErrorAction SilentlyContinue | Copy-Item -Destination 'bin\' -Force
           Get-ChildItem 'bin' | Select-Object Name, Length
 
+      - name: Generate version-info.json from commit & package.json
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = Get-Content 'package.json' -Raw | ConvertFrom-Json
+          $ver = [string]$pkg.version
+          $sha = '${{ github.sha }}'
+          $msg = (git log -1 --pretty=%s).Trim()
+          $cdate = (git log -1 --pretty=%cI).Trim()
+          $now = (Get-Date).ToUniversalTime().ToString('o')
+          $info = [ordered]@{
+            version = $ver
+            commitSha = $sha
+            commitMessage = $msg
+            commitDate = $cdate
+            builtAt = $now
+          } | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'version-info.json'), $info, (New-Object System.Text.UTF8Encoding $false))
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "Built version v$ver ($($sha.Substring(0,7)))"
+
       - name: Install dependencies
         run: npm install
 
@@ -67,12 +89,18 @@ jobs:
       - name: Publish GitHub Release with EXE binaries
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Comic Story Veo 3 Studio v1.0.0 (Windows EXE)
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: Comic Story Veo 3 Studio v${{ steps.meta.outputs.version }} (Windows EXE)
+          make_latest: 'true'
           body: |
-            ## Comic Story Veo 3 Studio v1.0.0 — Windows 64-bit
-            - **Bản Portable chạy ngay không cần cài đặt:** `Comic-Story-Veo3-Studio-Portable-1.0.0.exe`
-            - **Bản Setup cài đặt (tạo icon Desktop & Start Menu):** `Comic-Story-Veo3-Studio-Setup-1.0.0.exe`
+            ## Comic Story Veo 3 Studio v${{ steps.meta.outputs.version }} — Windows 64-bit
+            - **Bản Portable chạy ngay không cần cài đặt:** `Comic-Story-Veo3-Studio-Portable-${{ steps.meta.outputs.version }}.exe`
+            - **Bản Setup cài đặt (tạo icon Desktop & Start Menu):** `Comic-Story-Veo3-Studio-Setup-${{ steps.meta.outputs.version }}.exe`
+            - **Mới ở v1.1.0:**
+              - Nút **⚡ Render 1 thể (Ảnh → Video)** tự tạo ảnh khung hình và tự gắn làm tham chiếu mà không cần upload tay.
+              - **Hàng chờ FIFO thông minh**: bấm nhiều cảnh liên tục không bị mở lại / reset trang Google Flow.
+              - Hỗ trợ **Nano Banana 3** & tự lấy URL MP4 đa định dạng để xem trực tiếp ngay trong tool (kèm nút phóng to xem lớn).
+              - Nút **🔄 Cập nhật Tool** tự kiểm tra & cập nhật trực tiếp theo commit mới nhất trên nhánh `main`.
             - Đã tích hợp sẵn `ffmpeg.exe` + `ffprobe.exe`, bộ ảnh tham chiếu (Ảnh 2 & Ảnh 3) và giọng đọc **Adam (ElevenLabs)**.
             - Yêu cầu máy Windows 10/11 64-bit có cài trình duyệt **Google Chrome** để đăng nhập Google Flow / Veo 3.
           files: |

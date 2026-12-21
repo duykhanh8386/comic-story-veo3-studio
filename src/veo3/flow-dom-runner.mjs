@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   FLOW_HOME_URL,
   acquireVeo3Worker,
+  getOrReuseFlowPage,
   isFlowDomain,
   isLoginRedirectUrl,
   updateAccountStatus,
@@ -71,12 +72,9 @@ async function waitMs(ms, signal) {
   });
 }
 
-async function ensureFlowTabAndProject(browser, existingFlowProjectId, projectTitle, signal, onProgress) {
-  const pages = await browser.pages();
-  let page =
-    pages.find((p) => !p.isClosed() && isFlowDomain(p.url())) ??
-    pages.find((p) => !p.isClosed() && p.url() === 'about:blank') ??
-    (await browser.newPage());
+export async function ensureFlowTabAndProject(browserOrSession, existingFlowProjectId, projectTitle, signal, onProgress) {
+  let flowProjectId = String(existingFlowProjectId ?? '').trim();
+  const page = await getOrReuseFlowPage(browserOrSession, flowProjectId);
 
   checkAbort(signal);
   if (!isFlowDomain(page.url())) {
@@ -92,28 +90,25 @@ async function ensureFlowTabAndProject(browser, existingFlowProjectId, projectTi
     );
   }
 
-  let flowProjectId = String(existingFlowProjectId ?? '').trim();
   if (!flowProjectId) {
     onProgress?.({ step: 'project', message: 'Đang tạo workspace Google Flow cho dự án...' });
     flowProjectId = await createFlowProject(page, projectTitle || 'Comic Story Veo 3 Studio', signal);
     checkAbort(signal);
   }
 
-  const targetPath = `/project/${flowProjectId}`;
-  let needsNav = true;
-  try {
-    const parsed = new URL(page.url());
-    needsNav = parsed.hostname !== 'flow.google.com' || parsed.pathname !== targetPath;
-  } catch {
-    needsNav = true;
-  }
+  // Only navigate if not already on this Flow project with the live editor present
+  const alreadyOnProject = isFlowDomain(page.url()) && page.url().includes(flowProjectId);
+  const editorAlreadyReady = alreadyOnProject && Boolean(await page.$(FLOW_EDITOR).catch(() => null));
 
-  if (needsNav) {
-    await page.goto(new URL(targetPath, FLOW_HOME_URL).toString(), {
+  if (!alreadyOnProject) {
+    await page.goto(new URL(`/project/${flowProjectId}`, FLOW_HOME_URL).toString(), {
       waitUntil: 'domcontentloaded',
       timeout: 30_000,
     });
     checkAbort(signal);
+  } else if (!editorAlreadyReady) {
+    // Wait briefly for SPA hydration before deciding whether to reload
+    await page.waitForSelector(FLOW_EDITOR, { visible: true, timeout: 10_000 }).catch(() => null);
   }
 
   if (isLoginRedirectUrl(page.url())) {
@@ -135,7 +130,7 @@ export async function withFlowProjectPage(
   const worker = await acquireVeo3Worker(accountId, { signal });
   try {
     const { page, flowProjectId: resolvedId } = await ensureFlowTabAndProject(
-      worker.browser,
+      worker.session || worker.browser,
       flowProjectId,
       projectTitle,
       signal,
@@ -232,8 +227,17 @@ async function selectFlowToggle(page, groupLabels, optionLabels, { optional = fa
   return true;
 }
 
+const IMAGE_MODEL_PRIORITY = [
+  'Nano Banana 3',
+  'Nano Banana Pro',
+  'Nano Banana 2.1',
+  'Nano Banana 2',
+  'Nano Banana 2 Lite',
+];
+
 function matchImageModelLabel(text) {
   const norm = normalizeLabel(text);
+  if (norm.includes('nano banana 3')) return 'Nano Banana 3';
   if (norm.includes('nano banana 2 lite')) return 'Nano Banana 2 Lite';
   if (norm.includes('nano banana pro')) return 'Nano Banana Pro';
   if (norm.includes('nano banana 2.1')) return 'Nano Banana 2.1';
@@ -253,28 +257,51 @@ function matchVideoModelTier(text, tier) {
 
 async function selectFlowImageModel(page, modelName) {
   await openSettingsPopover(page);
+  const desired = matchImageModelLabel(modelName) || 'Nano Banana 3';
+
+  // Check current settings trigger summary text first
+  const triggerSummary = await page
+    .$eval('flow-base-prompt-box button.settings-trigger-button', (el) => el.textContent || '')
+    .catch(() => '');
+  if (matchImageModelLabel(triggerSummary) === desired) return desired;
+
   const pickerBtn =
     (await page.$(`${FLOW_SETTINGS} button[aria-label="Select model family"]`)) ??
-    (await page.$(`${FLOW_SETTINGS} > button[aria-haspopup="menu"]`));
-  if (!pickerBtn) throw new Error('Không tìm thấy menu chọn model ảnh trên Google Flow.');
+    (await page.$(`${FLOW_SETTINGS} > button[aria-haspopup="menu"]`)) ??
+    (await page.$(`${FLOW_SETTINGS} button[aria-haspopup="menu"]`));
+  if (!pickerBtn) {
+    // Some accounts show the active model without a dropdown in Image mode
+    return matchImageModelLabel(triggerSummary) || desired;
+  }
 
-  const desired = matchImageModelLabel(modelName) || 'Nano Banana Pro';
   const current = await pickerBtn.evaluate((el) => el.textContent || '');
   if (matchImageModelLabel(current) === desired) return desired;
 
   await pickerBtn.click();
   await page.waitForSelector(FLOW_MODEL_MENU_ITEMS, { visible: true, timeout: 10_000 });
   const items = await page.$$(FLOW_MODEL_MENU_ITEMS);
+  const candidates = [];
   for (const item of items) {
     const label = await item.evaluate((el) => el.querySelector('.label')?.textContent || el.textContent || '');
-    if (matchImageModelLabel(label) === desired) {
-      await item.click();
-      await waitMs(350);
-      return desired;
+    const matched = matchImageModelLabel(label);
+    candidates.push({ item, label: label.replace(/\s+/g, ' ').trim(), matched });
+  }
+
+  let chosen = candidates.find((c) => c.matched === desired);
+  if (!chosen) {
+    for (const fallbackModel of IMAGE_MODEL_PRIORITY) {
+      chosen = candidates.find((c) => c.matched === fallbackModel);
+      if (chosen) break;
     }
   }
-  await page.keyboard.press('Escape').catch(() => {});
-  throw new Error(`Không tìm thấy model ảnh "${desired}" trên Google Flow.`);
+  if (!chosen) chosen = candidates[0] || null;
+  if (!chosen) {
+    await page.keyboard.press('Escape').catch(() => {});
+    throw new Error(`Không tìm thấy model ảnh "${desired}" trên Google Flow.`);
+  }
+  await chosen.item.click();
+  await waitMs(350);
+  return chosen.matched || chosen.label;
 }
 
 async function selectFlowVideoModel(page, requestedTier = 'lite_low_priority') {
@@ -313,34 +340,79 @@ async function selectFlowVideoModel(page, requestedTier = 'lite_low_priority') {
   return { selectedLabel: chosen.label, fallbackUsed };
 }
 
+async function dismissUploadConsentIfPresent(page) {
+  try {
+    await page.evaluate(() => {
+      try {
+        localStorage.setItem('flow-video-upload-consent-dismissed', 'true');
+      } catch {
+        // ignore storage restrictions
+      }
+      const dialogs = Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"]'));
+      for (const dlg of dialogs) {
+        const text = (dlg.textContent || '').toLowerCase();
+        // Never touch CAPTCHA or sign-in dialogs
+        if (/recaptcha|captcha|verify you are human|xác minh/.test(text)) continue;
+        if (!/upload|consent|rights|agree|terms|tải lên|quyền|đồng ý|điều khoản/.test(text)) continue;
+        const btn = Array.from(dlg.querySelectorAll('button')).find((b) => {
+          const label = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`.toLowerCase().trim();
+          return /\b(agree|accept|confirm|continue|got it)\b|đồng ý|tiếp tục|xác nhận|tôi hiểu/.test(label);
+        });
+        if (btn && !btn.disabled) btn.click();
+      }
+    });
+  } catch {
+    // best-effort only
+  }
+}
+
 export async function resetFlowComposer(page, flowProjectId, signal) {
   checkAbort(signal);
   await closeSettingsPopover(page).catch(() => {});
+  await page.keyboard.press('Escape').catch(() => {});
+  await dismissUploadConsentIfPresent(page);
 
-  const editor = await page.$(FLOW_EDITOR);
+  let editor = await page.$(FLOW_EDITOR).catch(() => null);
+  if (!editor) {
+    // Only reload if the editor itself is completely missing/detached
+    await page.goto(new URL(`/project/${flowProjectId}`, FLOW_HOME_URL).toString(), {
+      waitUntil: 'domcontentloaded',
+      timeout: 30_000,
+    });
+    editor = await page.waitForSelector(FLOW_EDITOR, { visible: true, timeout: 30_000 });
+  }
+
   if (editor) {
-    const existing = await editor.evaluate((el) => el.textContent?.trim() || '');
+    const existing = await editor.evaluate((el) => el.textContent?.trim() || '').catch(() => '');
     if (existing) {
       await editor.click();
       await page.keyboard.down('Control');
       await page.keyboard.press('KeyA');
       await page.keyboard.up('Control');
       await page.keyboard.press('Backspace');
-      await waitMs(150, signal);
+      await waitMs(120, signal);
     }
   }
 
-  const countImgs = () => page.$eval(FLOW_PROMPT_BOX, (el) => el.querySelectorAll('img').length).catch(() => 0);
-  for (let i = 0; i < 6 && (await countImgs()) > 0; i++) {
+  // Click actual attachment/chip close buttons inside prompt box — never force full-page reload for decorative images
+  for (let i = 0; i < 8; i++) {
     const removed = await page
       .evaluate((boxSel) => {
         const box = document.querySelector(boxSel);
         if (!box) return false;
-        const rm = Array.from(box.querySelectorAll('button')).find((b) =>
-          /remove|delete|clear|close|xóa|xoá|bỏ|gỡ/.test(
-            `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.textContent || ''}`.toLowerCase(),
-          ),
-        );
+        const buttons = Array.from(box.querySelectorAll('button'));
+        const rm = buttons.find((b) => {
+          if (b.disabled || b.classList.contains('settings-trigger-button') || b.classList.contains('add-menu-trigger') || b.classList.contains('generate-icon-button')) {
+            return false;
+          }
+          const meta = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.className || ''}`.toLowerCase();
+          const iconText = Array.from(b.querySelectorAll('mat-icon')).map((m) => (m.textContent || '').trim().toLowerCase()).join(' ');
+          const text = (b.textContent || '').trim().toLowerCase();
+          if (/remove|delete|clear|close|xóa|xoá|bỏ|gỡ/.test(meta)) return true;
+          if (/^(close|cancel|clear|delete|remove_circle|backspace)$/.test(iconText)) return true;
+          if (/^(×|✕|x|close|clear)$/.test(text)) return true;
+          return false;
+        });
         if (rm) {
           rm.click();
           return true;
@@ -349,15 +421,7 @@ export async function resetFlowComposer(page, flowProjectId, signal) {
       }, FLOW_PROMPT_BOX)
       .catch(() => false);
     if (!removed) break;
-    await waitMs(200, signal);
-  }
-
-  if ((await countImgs()) > 0) {
-    await page.goto(new URL(`/project/${flowProjectId}`, FLOW_HOME_URL).toString(), {
-      waitUntil: 'domcontentloaded',
-      timeout: 30_000,
-    });
-    await page.waitForSelector(FLOW_EDITOR, { visible: true, timeout: 30_000 });
+    await waitMs(180, signal);
   }
 }
 
@@ -386,11 +450,12 @@ function isMaseqResponse(res, flowProjectId) {
   if (res.request().method() !== 'POST') return false;
   try {
     const u = new URL(res.url());
+    const sourcePath = u.searchParams.get('source-path') || '';
     return (
-      u.hostname === 'flow.google.com' &&
+      isFlowDomain(u.toString()) &&
       u.pathname.endsWith(FLOW_BATCH_PATH) &&
       u.searchParams.get('rpcids')?.split(',').includes('maseQ') === true &&
-      u.searchParams.get('source-path') === `/project/${flowProjectId}`
+      (!flowProjectId || sourcePath.includes(flowProjectId))
     );
   } catch {
     return false;
@@ -452,18 +517,58 @@ async function waitForMaseqUploads(page, flowProjectId, expectedCount, triggerFn
   }
 }
 
-export async function attachImagesToFlowComposer(page, flowProjectId, filePaths, signal) {
+function mimeFromExt(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.png') return 'image/png';
+  if (ext === '.webp') return 'image/webp';
+  if (ext === '.gif') return 'image/gif';
+  return 'image/jpeg';
+}
+
+async function countComposerImgs(page) {
+  return page.$eval(FLOW_PROMPT_BOX, (el) => el.querySelectorAll('img').length).catch(() => 0);
+}
+
+async function trySelectExistingMediaInPicker(page, mediaIds = []) {
+  const cleanIds = mediaIds.filter((id) => UUID_RE.test(String(id || '').replace(/_upsampled$/, '')));
+  if (cleanIds.length === 0) return null;
+  for (const id of cleanIds) {
+    const clicked = await page
+      .evaluate((targetId) => {
+        const scopes = Array.from(document.querySelectorAll('.cdk-overlay-pane, [role="menu"], [role="dialog"], flow-add-menu'));
+        for (const scope of scopes) {
+          const hit =
+            scope.querySelector(`[data-media-id*="${targetId}"]`) ||
+            scope.querySelector(`img[src*="${targetId}"]`);
+          if (hit) {
+            const btn = hit.closest('button, [role="menuitem"], [role="option"]') || hit;
+            btn.click();
+            return true;
+          }
+        }
+        return false;
+      }, id)
+      .catch(() => false);
+    if (clicked) return id;
+  }
+  return null;
+}
+
+export async function attachImagesToFlowComposer(page, flowProjectId, filePaths, signal, { preferMediaIds = [] } = {}) {
   const validPaths = (filePaths || []).filter((p) => p && fs.existsSync(p)).map((p) => path.resolve(p));
   if (validPaths.length === 0) return [];
   checkAbort(signal);
+  await dismissUploadConsentIfPresent(page);
+  const beforeImgs = await countComposerImgs(page);
 
+  // Strategy A: CDP Drag-and-Drop onto Flow prompt box
   try {
     return await waitForMaseqUploads(
       page,
       flowProjectId,
       validPaths.length,
       async () => {
-        const boxHandle = await page.waitForSelector(FLOW_PROMPT_BOX, { visible: true, timeout: 25_000, signal });
+        const boxHandle = await page.waitForSelector(FLOW_PROMPT_BOX, { visible: true, timeout: 20_000, signal });
         const box = await boxHandle.boundingBox();
         if (!box) throw new Error('Không tìm thấy vùng thả ảnh Google Flow.');
         const x = Math.round(box.x + box.width / 2);
@@ -472,40 +577,145 @@ export async function attachImagesToFlowComposer(page, flowProjectId, filePaths,
         const data = { items: [], files: validPaths, dragOperationsMask: 1 };
         try {
           await cdp.send('Input.dispatchDragEvent', { type: 'dragEnter', x, y, data });
-          await page.waitForSelector('flow-prompt-box-drop-zone', { timeout: 5000, signal });
+          await page.waitForSelector('flow-prompt-box-drop-zone', { timeout: 4000, signal }).catch(() => {});
           await cdp.send('Input.dispatchDragEvent', { type: 'dragOver', x, y, data });
           await cdp.send('Input.dispatchDragEvent', { type: 'drop', x, y, data });
+          await dismissUploadConsentIfPresent(page);
         } finally {
           await cdp.detach().catch(() => {});
         }
       },
       signal,
+      25_000,
     );
   } catch (err) {
     if (err?.name === 'AbortError' || err instanceof FlowRpcError) throw err;
-
-    const fileInput = await page.$(`${FLOW_PROMPT_BOX} input[type="file"], flow-base-prompt-box input[type="file"]`);
-    if (fileInput) {
-      return waitForMaseqUploads(page, flowProjectId, validPaths.length, () => fileInput.uploadFile(...validPaths), signal);
+    if ((await countComposerImgs(page)) >= beforeImgs + validPaths.length) {
+      return preferMediaIds.slice(0, validPaths.length);
     }
-
-    const frameBtn = await page.$(
-      `${FLOW_PROMPT_BOX} button[aria-label*="frame" i], ${FLOW_PROMPT_BOX} button[aria-label*="khung" i], ${FLOW_PROMPT_BOX} button[aria-label*="add" i], ${FLOW_PROMPT_BOX} button[aria-label*="upload" i]`,
-    );
-    if (frameBtn) {
-      return waitForMaseqUploads(
-        page,
-        flowProjectId,
-        validPaths.length,
-        async () => {
-          const [chooser] = await Promise.all([page.waitForFileChooser({ timeout: 10_000 }), frameBtn.click()]);
-          await chooser.accept(validPaths);
-        },
-        signal,
-      );
-    }
-    throw err;
   }
+
+  // Strategy B: Open add-menu-trigger / frame-slot picker -> pick existing mediaId OR upload via FileChooser / file input
+  try {
+    const pickerTrigger =
+      (await page.$(`${FLOW_PROMPT_BOX} button.add-menu-trigger`)) ??
+      (await page.$(`${FLOW_PROMPT_BOX} button[aria-label*="frame" i], ${FLOW_PROMPT_BOX} button[aria-label*="khung" i], ${FLOW_PROMPT_BOX} button[aria-label*="thành phần" i], ${FLOW_PROMPT_BOX} button[aria-label*="ingredient" i], ${FLOW_PROMPT_BOX} button[aria-label*="add" i], ${FLOW_PROMPT_BOX} button[aria-label*="upload" i]`));
+
+    if (pickerTrigger) {
+      await pickerTrigger.click();
+      await waitMs(450, signal);
+      await dismissUploadConsentIfPresent(page);
+
+      if (preferMediaIds.length > 0 && validPaths.length === 1) {
+        const pickedId = await trySelectExistingMediaInPicker(page, preferMediaIds);
+        if (pickedId) {
+          await waitMs(350, signal);
+          if ((await countComposerImgs(page)) > beforeImgs) {
+            return [pickedId];
+          }
+        }
+      }
+
+      const overlayInput = await page.$('.cdk-overlay-pane input[type="file"], flow-add-menu input[type="file"], input[type="file"]');
+      if (overlayInput) {
+        return await waitForMaseqUploads(page, flowProjectId, validPaths.length, async () => {
+          await overlayInput.uploadFile(...validPaths);
+          await dismissUploadConsentIfPresent(page);
+        }, signal, 60_000);
+      }
+
+      const uploadBtnHandle = await page
+        .evaluateHandle(() => {
+          const scopes = Array.from(document.querySelectorAll('.cdk-overlay-pane, [role="menu"], [role="dialog"], flow-add-menu'));
+          for (const scope of scopes) {
+            const btns = Array.from(scope.querySelectorAll('button, [role="menuitem"]'));
+            const hit = btns.find((b) => {
+              const meta = `${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`.toLowerCase();
+              const icon = Array.from(b.querySelectorAll('mat-icon')).map((m) => (m.textContent || '').trim().toLowerCase()).join(' ');
+              return /upload|tải lên|tải ảnh|từ máy|from device|add_photo_alternate|cloud_upload/.test(`${meta} ${icon}`);
+            });
+            if (hit) return hit;
+          }
+          return null;
+        })
+        .catch(() => null);
+
+      const uploadBtn = uploadBtnHandle?.asElement?.() || null;
+      if (uploadBtn) {
+        return await waitForMaseqUploads(
+          page,
+          flowProjectId,
+          validPaths.length,
+          async () => {
+            const [chooser] = await Promise.all([
+              page.waitForFileChooser({ timeout: 10_000 }),
+              uploadBtn.click(),
+            ]);
+            await chooser.accept(validPaths);
+            await dismissUploadConsentIfPresent(page);
+          },
+          signal,
+          60_000,
+        );
+      }
+      await page.keyboard.press('Escape').catch(() => {});
+    }
+
+    const directInput = await page.$(`${FLOW_PROMPT_BOX} input[type="file"], flow-base-prompt-box input[type="file"], input[type="file"]`);
+    if (directInput) {
+      return await waitForMaseqUploads(page, flowProjectId, validPaths.length, async () => {
+        await directInput.uploadFile(...validPaths);
+        await dismissUploadConsentIfPresent(page);
+      }, signal, 60_000);
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError' || err instanceof FlowRpcError) throw err;
+    await page.keyboard.press('Escape').catch(() => {});
+    if ((await countComposerImgs(page)) >= beforeImgs + validPaths.length) {
+      return preferMediaIds.slice(0, validPaths.length);
+    }
+  }
+
+  // Strategy C: In-page DataTransfer Paste / Drop constructed from base64 bytes
+  const filesData = validPaths.map((fp) => ({
+    name: path.basename(fp),
+    mime: mimeFromExt(fp),
+    base64: fs.readFileSync(fp).toString('base64'),
+  }));
+
+  return await waitForMaseqUploads(
+    page,
+    flowProjectId,
+    validPaths.length,
+    async () => {
+      await page.evaluate(
+        ({ files, editorSel, boxSel }) => {
+          const dt = new DataTransfer();
+          for (const f of files) {
+            const bin = atob(f.base64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            dt.items.add(new File([bytes], f.name, { type: f.mime }));
+          }
+          const editor = document.querySelector(editorSel);
+          if (editor) {
+            editor.focus();
+            editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+          }
+          const box = document.querySelector(boxSel);
+          if (box) {
+            box.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            box.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+            box.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+          }
+        },
+        { files: filesData, editorSel: FLOW_EDITOR, boxSel: FLOW_PROMPT_BOX },
+      );
+      await dismissUploadConsentIfPresent(page);
+    },
+    signal,
+    60_000,
+  );
 }
 
 export async function configureFlowSettings(page, opts) {
@@ -561,8 +771,9 @@ async function waitForFlowRpcResponse(page, flowProjectId, rpcNames, triggerFn, 
       let rpcIds = [];
       try {
         const u = new URL(res.url());
-        if (u.hostname !== 'flow.google.com' || !u.pathname.endsWith(FLOW_BATCH_PATH)) return;
-        if (u.searchParams.get('source-path') !== `/project/${flowProjectId}`) return;
+        if (!isFlowDomain(u.toString()) || !u.pathname.endsWith(FLOW_BATCH_PATH)) return;
+        const sourcePath = u.searchParams.get('source-path') || '';
+        if (flowProjectId && !sourcePath.includes(flowProjectId)) return;
         rpcIds = (u.searchParams.get('rpcids') || '').split(',').map((s) => s.trim());
       } catch {
         return;
@@ -771,18 +982,16 @@ export async function generateKeyframesForScene({
   return { images, notice };
 }
 
-export async function generateVideosForScene({
+export async function submitVideoForScene({
   page,
   flowProjectId,
   scene,
   keyframeFilePath,
+  keyframeMediaId = '',
   settings,
-  outputDir,
   signal,
   onProgress,
-  onVideoReady,
 }) {
-  fs.mkdirSync(outputDir, { recursive: true });
   const durationSec = [4, 6, 8].includes(Number(settings.clipDurationSec)) ? Number(settings.clipDurationSec) : 8;
   const outputCount = Math.min(4, Math.max(1, Number(settings.videoOutputCount) || 4));
   const subMode = settings.videoSubMode === 'ingredients' ? 'ingredients' : 'frames';
@@ -793,6 +1002,7 @@ export async function generateVideosForScene({
   });
 
   await resetFlowComposer(page, flowProjectId, signal);
+  // Configure Video mode settings BEFORE attaching the start frame so toggling mode does not clear chips
   const cfg = await configureFlowSettings(page, {
     kind: 'video',
     videoSubMode: subMode,
@@ -807,9 +1017,11 @@ export async function generateVideosForScene({
     : null;
 
   if (keyframeFilePath && fs.existsSync(keyframeFilePath)) {
-    onProgress?.({ step: 'uploading', message: `Cảnh ${scene.order}: Đang tải ảnh khung hình gốc lên Google Flow...` });
+    onProgress?.({ step: 'uploading', message: `Cảnh ${scene.order}: Đang tự động gắn ảnh khung hình làm tham chiếu...` });
     try {
-      await attachImagesToFlowComposer(page, flowProjectId, [keyframeFilePath], signal);
+      await attachImagesToFlowComposer(page, flowProjectId, [keyframeFilePath], signal, {
+        preferMediaIds: keyframeMediaId ? [keyframeMediaId] : [],
+      });
     } catch (err) {
       if (err instanceof FlowRpcError) {
         throw Object.assign(
@@ -843,9 +1055,35 @@ export async function generateVideosForScene({
   const generations = extractAllVideoGenerations(payload, flowProjectId);
   if (generations.length === 0) throw new Error(`Không lấy được mã video từ phản hồi ${rpcRes.rpcId}.`);
 
-  const pending = generations.map((g, i) => ({ ...g, variantIndex: i + 1, done: false, failed: false }));
+  return {
+    generations,
+    selectedVideoModelLabel: cfg.selectedVideoModelLabel,
+    notice,
+    durationSec,
+  };
+}
+
+export async function pollVideoGenerationsForScene({
+  page,
+  scene,
+  generations,
+  selectedVideoModelLabel,
+  durationSec,
+  outputDir,
+  signal,
+  onProgress,
+  onVideoReady,
+}) {
+  fs.mkdirSync(outputDir, { recursive: true });
+  const pending = generations.map((g, i) => ({
+    ...g,
+    variantIndex: i + 1,
+    done: false,
+    failed: false,
+    detailAttempts: 0,
+  }));
   const completed = [];
-  const maxPolls = 45;
+  const maxPolls = 50;
 
   for (let attempt = 1; attempt <= maxPolls; attempt++) {
     const remaining = pending.filter((p) => !p.done && !p.failed);
@@ -853,7 +1091,7 @@ export async function generateVideosForScene({
 
     onProgress?.({
       step: 'polling',
-      message: `Cảnh ${scene.order}: Đang chờ render ${remaining.length}/${pending.length} video (kiểm tra ${attempt}/${maxPolls})...`,
+      message: `Cảnh ${scene.order}: Flow đang render ${remaining.length}/${pending.length} video (lần ${attempt}/${maxPolls})...`,
       progress: Math.min(95, Math.round((attempt / maxPolls) * 80) + Math.round((completed.length / pending.length) * 20)),
     });
 
@@ -866,14 +1104,52 @@ export async function generateVideosForScene({
         if (status.state === 'failed') {
           item.failed = true;
           item.error = status.failureReason
-            ? formatFlowError(400, JSON.stringify({ error: { details: [{ reason: status.failureReason }] } }), cfg.selectedVideoModelLabel, true)
+            ? formatFlowError(400, JSON.stringify({ error: { details: [{ reason: status.failureReason }] } }), selectedVideoModelLabel, true)
             : 'Veo 3 báo render video thất bại.';
           continue;
         }
         if (status.state === 'success') {
-          const detail = await fetchFlowAssetDetail({ page, projectId: status.projectId || item.projectId, mediaId: status.mediaId || item.mediaId, signal });
-          if (!detail.videoUrl) continue;
-          const buf = await downloadMediaBufferFromFlowPage(page, detail.videoUrl, signal);
+          const targetProjectId = status.projectId || item.projectId;
+          const targetMediaId = status.mediaId || item.mediaId;
+
+          let buf = null;
+          let detail = null;
+          for (let dTry = 1; dTry <= 6 && !buf; dTry++) {
+            checkAbort(signal);
+            detail = await fetchFlowAssetDetail({
+              page,
+              projectId: targetProjectId,
+              mediaId: targetMediaId,
+              signal,
+              isVideo: true,
+            });
+            const urlCandidates = [
+              detail.videoUrl,
+              ...(detail.candidateVideoUrls || []),
+              detail.redirectVideoUrl,
+            ].filter(Boolean);
+            const uniqueUrls = [...new Set(urlCandidates)];
+
+            for (const url of uniqueUrls) {
+              try {
+                buf = await downloadMediaBufferFromFlowPage(page, url, signal, { minBytes: 4096 });
+                break;
+              } catch (dlErr) {
+                if (dlErr?.name === 'AbortError') throw dlErr;
+              }
+            }
+            if (!buf && dTry < 6) await waitMs(2500, signal);
+          }
+
+          if (!buf) {
+            item.detailAttempts += 1;
+            if (item.detailAttempts >= 3) {
+              item.failed = true;
+              item.error = 'Video đã xong trên Flow nhưng không tải được file MP4.';
+            }
+            continue;
+          }
+
           const filename = `scene_${scene.order}_v${item.variantIndex}_${Date.now()}_${crypto.randomUUID().slice(0, 4)}.mp4`;
           const destPath = path.join(outputDir, filename);
           writeBufferAtomically(destPath, buf);
@@ -883,10 +1159,10 @@ export async function generateVideosForScene({
             id: `vid_${crypto.randomUUID().slice(0, 8)}`,
             filename,
             filePath: destPath,
-            mediaId: detail.mediaId || item.mediaId,
-            flowProjectId: detail.projectId || item.projectId,
+            mediaId: detail?.mediaId || targetMediaId,
+            flowProjectId: detail?.projectId || targetProjectId,
             variantIndex: item.variantIndex,
-            modelLabel: cfg.selectedVideoModelLabel,
+            modelLabel: selectedVideoModelLabel,
             durationSec: Math.round((info.duration || durationSec) * 100) / 100,
             width: info.width || 0,
             height: info.height || 0,
@@ -906,5 +1182,41 @@ export async function generateVideosForScene({
   if (completed.length === 0) {
     throw new Error(pending.find((p) => p.error)?.error || 'Hết thời gian chờ Google Flow render video ngắn.');
   }
-  return { videos: completed, notice };
+  return { videos: completed };
+}
+
+export async function generateVideosForScene({
+  page,
+  flowProjectId,
+  scene,
+  keyframeFilePath,
+  keyframeMediaId = '',
+  settings,
+  outputDir,
+  signal,
+  onProgress,
+  onVideoReady,
+}) {
+  const submitted = await submitVideoForScene({
+    page,
+    flowProjectId,
+    scene,
+    keyframeFilePath,
+    keyframeMediaId,
+    settings,
+    signal,
+    onProgress,
+  });
+  const polled = await pollVideoGenerationsForScene({
+    page,
+    scene,
+    generations: submitted.generations,
+    selectedVideoModelLabel: submitted.selectedVideoModelLabel,
+    durationSec: submitted.durationSec,
+    outputDir,
+    signal,
+    onProgress,
+    onVideoReady,
+  });
+  return { videos: polled.videos, notice: submitted.notice };
 }

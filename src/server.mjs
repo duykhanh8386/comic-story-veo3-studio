@@ -40,8 +40,9 @@ import {
   listProjects,
   updateProject,
 } from './studio/story-store.mjs';
+import { createRenderQueue } from './studio/render-queue.mjs';
 import { assembleStoryMasterVideo } from './studio/video-assembler.mjs';
-import { generateKeyframesForScene, generateVideosForScene, withFlowProjectPage } from './veo3/flow-dom-runner.mjs';
+import { applyLatestUpdate, checkLatestUpdate, getLocalVersionInfo } from './updater.mjs';
 import { DEFAULT_ADAM_VOICE, listNarratorVoices, resolveVoiceConfig, synthesizeSpeechToFile } from './voice/adam-tts.mjs';
 
 const PUBLIC_DIR = path.join(APP_ROOT, 'public');
@@ -180,6 +181,8 @@ function createJobStore() {
 function buildApp() {
   const app = express();
   const jobStore = createJobStore();
+  const renderQueue = createRenderQueue({ resolveReferenceItems: resolveProjectReferenceItems });
+  app.locals.renderQueue = renderQueue;
 
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
@@ -199,6 +202,8 @@ function buildApp() {
       ok: true,
       standalone: true,
       appRoot: APP_ROOT,
+      versionInfo: getLocalVersionInfo(),
+      queue: renderQueue.getSnapshot(),
       ffmpeg,
       references: {
         veo3Settings: { ...BUNDLED_REFERENCES.veo3Settings, exists: fs.existsSync(BUNDLED_REFERENCES.veo3Settings.path) },
@@ -532,209 +537,90 @@ function buildApp() {
     res.json({ ok: true, job: jobStore.publicView(job) });
   });
 
-  async function runKeyframesBatch(job, projectId, sceneIds) {
-    const p = getProject(projectId);
-    const paths = getProjectPaths(projectId);
-    const scenes = p.scenes.filter((s) => !sceneIds?.length || sceneIds.includes(s.id));
-    if (!scenes.length) throw new Error('Không có phân cảnh nào.');
-    const refs = resolveProjectReferenceItems(p);
-    job.total = scenes.length;
-    job.done = 0;
+  // Persistent FIFO Render Queue endpoints
+  app.get('/api/queue', (_req, res) => {
+    res.json({ ok: true, queue: renderQueue.getSnapshot() });
+  });
 
-    await withFlowProjectPage(
-      {
-        accountId: p.settings.accountId,
-        flowProjectId: p.flowProjectId,
-        projectTitle: p.name,
-        signal: job._controller.signal,
-        onProgress: ({ message }) => jobStore.pushLog(job, message),
-        onFlowProjectId: (newId) => updateProject(projectId, (proj) => { proj.flowProjectId = newId; }),
-      },
-      async ({ page, flowProjectId }) => {
-        for (let i = 0; i < scenes.length; i++) {
-          if (job._controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-          const liveProj = getProject(projectId);
-          const liveScene = liveProj.scenes.find((s) => s.id === scenes[i].id);
-          if (!liveScene) continue;
-          updateProject(projectId, (proj) => {
-            const s = proj.scenes.find((x) => x.id === liveScene.id);
-            if (s) { s.status = 'generating_image'; s.lastError = null; }
-          });
-          try {
-            const result = await generateKeyframesForScene({
-              page,
-              flowProjectId,
-              scene: liveScene,
-              settings: liveProj.settings,
-              referenceItems: refs,
-              outputDir: paths.images,
-              signal: job._controller.signal,
-              onProgress: ({ message }) => jobStore.pushLog(job, message),
-            });
-            updateProject(projectId, (proj) => {
-              const s = proj.scenes.find((x) => x.id === liveScene.id);
-              if (!s) return;
-              s.keyframeImages.push(...result.images);
-              if (!s.selectedImageId && result.images[0]) s.selectedImageId = result.images[0].id;
-              s.status = 'image_ready';
-              if (result.notice) s.notice = result.notice;
-            });
-          } catch (err) {
-            if (err?.name === 'AbortError') throw err;
-            updateProject(projectId, (proj) => {
-              const s = proj.scenes.find((x) => x.id === liveScene.id);
-              if (s) { s.status = 'error'; s.lastError = err.message; }
-            });
-            jobStore.pushLog(job, `Lỗi ảnh Cảnh ${liveScene.order}: ${err.message}`);
-            if (err?.code === 'need_login') throw err;
-          }
-          job.done = i + 1;
-          job.progress = Math.round((job.done / job.total) * 100);
-        }
-      },
-    );
-  }
-
-  async function runVideosBatch(job, projectId, sceneIds) {
-    const p = getProject(projectId);
-    const paths = getProjectPaths(projectId);
-    const scenes = p.scenes.filter((s) => !sceneIds?.length || sceneIds.includes(s.id));
-    if (!scenes.length) throw new Error('Không có phân cảnh nào.');
-    job.total = scenes.length;
-    job.done = 0;
-
-    await withFlowProjectPage(
-      {
-        accountId: p.settings.accountId,
-        flowProjectId: p.flowProjectId,
-        projectTitle: p.name,
-        signal: job._controller.signal,
-        onProgress: ({ message }) => jobStore.pushLog(job, message),
-        onFlowProjectId: (newId) => updateProject(projectId, (proj) => { proj.flowProjectId = newId; }),
-      },
-      async ({ page, flowProjectId }) => {
-        for (let i = 0; i < scenes.length; i++) {
-          if (job._controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
-          const liveProj = getProject(projectId);
-          const liveScene = liveProj.scenes.find((s) => s.id === scenes[i].id);
-          if (!liveScene) continue;
-          const img = liveScene.keyframeImages.find((x) => x.id === liveScene.selectedImageId) || liveScene.keyframeImages[0];
-          if (!img?.filePath || !fs.existsSync(img.filePath)) {
-            updateProject(projectId, (proj) => {
-              const s = proj.scenes.find((x) => x.id === liveScene.id);
-              if (s) { s.status = 'error'; s.lastError = 'Chưa có ảnh khung hình gốc.'; }
-            });
-            job.done = i + 1;
-            job.progress = Math.round((job.done / job.total) * 100);
-            continue;
-          }
-          updateProject(projectId, (proj) => {
-            const s = proj.scenes.find((x) => x.id === liveScene.id);
-            if (s) { s.status = 'generating_video'; s.lastError = null; }
-          });
-          try {
-            const result = await generateVideosForScene({
-              page,
-              flowProjectId,
-              scene: liveScene,
-              keyframeFilePath: img.filePath,
-              settings: liveProj.settings,
-              outputDir: paths.videos,
-              signal: job._controller.signal,
-              onProgress: ({ message, progress }) => {
-                jobStore.pushLog(job, message);
-                if (typeof progress === 'number') job.progress = Math.min(99, Math.round(((i + progress / 100) / job.total) * 100));
-              },
-              onVideoReady: (vid) => {
-                updateProject(projectId, (proj) => {
-                  const s = proj.scenes.find((x) => x.id === liveScene.id);
-                  if (!s) return;
-                  s.videos.push(vid);
-                  if (s.selectedVideoIds.length === 0) s.selectedVideoIds = [vid.id];
-                });
-                jobStore.pushLog(job, `Cảnh ${liveScene.order}: Đã tải video #${vid.variantIndex} (${vid.durationSec}s)!`);
-              },
-            });
-            updateProject(projectId, (proj) => {
-              const s = proj.scenes.find((x) => x.id === liveScene.id);
-              if (!s) return;
-              s.status = 'video_ready';
-              if (result.notice) s.notice = result.notice;
-            });
-          } catch (err) {
-            if (err?.name === 'AbortError') throw err;
-            updateProject(projectId, (proj) => {
-              const s = proj.scenes.find((x) => x.id === liveScene.id);
-              if (s) { s.status = 'error'; s.lastError = err.message; }
-            });
-            jobStore.pushLog(job, `Lỗi video Cảnh ${liveScene.order}: ${err.message}`);
-            if (err?.code === 'need_login') throw err;
-          }
-          job.done = i + 1;
-          job.progress = Math.round((job.done / job.total) * 100);
-        }
-      },
-    );
-  }
-
-  app.post('/api/projects/:id/jobs/keyframes', (req, res) => {
+  app.post('/api/projects/:id/queue', (req, res) => {
     try {
-      const p = getProject(req.params.id);
+      const mode = String(req.body?.mode || 'one_shot');
       const sceneIds = Array.isArray(req.body?.sceneIds) ? req.body.sceneIds : null;
-      const job = jobStore.create({ projectId: p.id, type: 'keyframes', total: sceneIds?.length || p.scenes.length });
-      res.status(202).json({ job: jobStore.publicView(job) });
-      runKeyframesBatch(job, p.id, sceneIds)
-        .then(() => { job.status = 'done'; job.progress = 100; jobStore.pushLog(job, 'Hoàn tất tạo ảnh khung hình!'); })
-        .catch((err) => {
-          job.status = err?.name === 'AbortError' ? 'cancelled' : 'failed';
-          job.error = err?.name === 'AbortError' ? null : err.message;
-          jobStore.pushLog(job, err?.name === 'AbortError' ? 'Đã dừng.' : `Lỗi: ${err.message}`);
-        });
+      const result = renderQueue.enqueue({ projectId: req.params.id, sceneIds, mode });
+      res.status(202).json({ ok: true, ...result });
     } catch (err) {
       res.status(err.status || 400).json({ error: err.message });
     }
   });
 
-  app.post('/api/projects/:id/jobs/videos', (req, res) => {
+  app.post('/api/queue/:taskId/cancel', (req, res) => {
+    const result = renderQueue.cancelTask(req.params.taskId);
+    res.status(result.ok ? 200 : 404).json(result);
+  });
+
+  app.post('/api/queue/cancel-all', (_req, res) => {
+    const result = renderQueue.cancelAll();
+    res.json(result);
+  });
+
+  // Legacy job endpoints routed through the unified FIFO Render Queue
+  function enqueueAsLegacyJob(req, res, mode) {
     try {
-      const p = getProject(req.params.id);
       const sceneIds = Array.isArray(req.body?.sceneIds) ? req.body.sceneIds : null;
-      const job = jobStore.create({ projectId: p.id, type: 'videos', total: sceneIds?.length || p.scenes.length });
-      res.status(202).json({ job: jobStore.publicView(job) });
-      runVideosBatch(job, p.id, sceneIds)
-        .then(() => { job.status = 'done'; job.progress = 100; jobStore.pushLog(job, 'Hoàn tất tạo video ngắn Veo 3!'); })
-        .catch((err) => {
-          job.status = err?.name === 'AbortError' ? 'cancelled' : 'failed';
-          job.error = err?.name === 'AbortError' ? null : err.message;
-          jobStore.pushLog(job, err?.name === 'AbortError' ? 'Đã dừng.' : `Lỗi: ${err.message}`);
-        });
+      const result = renderQueue.enqueue({ projectId: req.params.id, sceneIds, mode });
+      const first = result.added[0] || result.queue.activeItems[0] || null;
+      res.status(202).json({
+        ok: true,
+        ...result,
+        job: first
+          ? {
+              id: first.id,
+              projectId: req.params.id,
+              type: mode,
+              status: 'running',
+              progress: result.queue.progress,
+              message: result.queue.message,
+            }
+          : null,
+      });
     } catch (err) {
       res.status(err.status || 400).json({ error: err.message });
     }
+  }
+
+  app.post('/api/projects/:id/jobs/keyframes', (req, res) => enqueueAsLegacyJob(req, res, 'keyframes'));
+  app.post('/api/projects/:id/jobs/videos', (req, res) => enqueueAsLegacyJob(req, res, 'videos'));
+  app.post('/api/projects/:id/jobs/auto-pipeline', (req, res) => enqueueAsLegacyJob(req, res, 'one_shot'));
+  app.post('/api/projects/:id/jobs/render-one-shot', (req, res) => enqueueAsLegacyJob(req, res, 'one_shot'));
+
+  // GitHub Commit Self-Updater
+  app.get('/api/updater/check', async (_req, res) => {
+    try {
+      const status = await checkLatestUpdate();
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
   });
 
-  app.post('/api/projects/:id/jobs/auto-pipeline', (req, res) => {
+  app.post('/api/updater/apply', async (req, res) => {
     try {
-      const p = getProject(req.params.id);
-      const job = jobStore.create({ projectId: p.id, type: 'auto_pipeline', total: p.scenes.length * 2 });
-      res.status(202).json({ job: jobStore.publicView(job) });
-      (async () => {
-        try {
-          jobStore.pushLog(job, 'Giai đoạn 1/2: Đang tạo ảnh khung hình...');
-          await runKeyframesBatch(job, p.id, null);
-          jobStore.pushLog(job, 'Giai đoạn 2/2: Tự động prompt tạo video ngắn Veo 3.1 Lite...');
-          await runVideosBatch(job, p.id, null);
-          job.status = 'done';
-          job.progress = 100;
-          jobStore.pushLog(job, 'Hoàn tất toàn bộ! Vào Bước 3 để chọn clip ghép video lớn.');
-        } catch (err) {
-          job.status = err?.name === 'AbortError' ? 'cancelled' : 'failed';
-          job.error = err?.name === 'AbortError' ? null : err.message;
-          jobStore.pushLog(job, err?.name === 'AbortError' ? 'Đã dừng.' : `Lỗi: ${err.message}`);
+      if (renderQueue.hasActiveWork()) {
+        if (req.body?.force !== true) {
+          return res.status(409).json({
+            ok: false,
+            error: 'Đang có tác vụ render trong hàng chờ. Hãy dừng hàng chờ hoặc xác nhận ép cập nhật.',
+          });
         }
-      })();
+        renderQueue.cancelAll();
+      }
+      const result = await applyLatestUpdate();
+      res.json({ ...result, restarting: true });
+      setTimeout(() => {
+        process.emit('comic-studio:apply-update', result);
+      }, 350);
     } catch (err) {
-      res.status(err.status || 400).json({ error: err.message });
+      res.status(500).json({ ok: false, error: err.message });
     }
   });
 
@@ -824,6 +710,7 @@ export async function startServer({ port = Number(process.env.PORT || 3200), hos
     port: actualPort,
     origin,
     close: async () => {
+      app.locals.renderQueue?.cancelAll?.();
       await closeAllBrowsers().catch(() => {});
       await new Promise((resolve) => {
         server.closeIdleConnections?.();

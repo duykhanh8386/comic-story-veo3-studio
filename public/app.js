@@ -7,7 +7,11 @@ const state = {
   activeTab: 'script',
   activeJobId: null,
   jobTimer: null,
+  queue: { running: false, activeCount: 0, items: [], activeItems: [], byScene: {}, progress: 0, message: '' },
+  queueTimer: null,
+  updaterStatus: null,
   saveTimer: null,
+  modalVideoCtx: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -103,14 +107,76 @@ function setupDialogs() {
       if (e.target === dlg) dlg.close();
     });
   });
+
+  $('mediaPreviewDialog').addEventListener('close', () => {
+    const vid = $('mediaPreviewVideo');
+    if (vid) {
+      vid.pause();
+      vid.removeAttribute('src');
+      vid.load();
+    }
+    state.modalVideoCtx = null;
+  });
+
+  $('btnModalToggleSelectVid').onclick = async () => {
+    if (!state.modalVideoCtx) return;
+    const { sceneId, vidId } = state.modalVideoCtx;
+    await toggleSceneVideoSelection(sceneId, vidId);
+    const scene = (state.project?.scenes || []).find((s) => s.id === sceneId);
+    const isSel = (scene?.selectedVideoIds || []).includes(vidId);
+    $('btnModalToggleSelectVid').textContent = isSel ? '✓ Đã chọn ghép (bấm để bỏ)' : 'Chọn ghép Video Lớn';
+    $('btnModalToggleSelectVid').className = `btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}`;
+  };
+
   document.body.addEventListener('click', (e) => {
     const zoom = e.target.closest('.zoomable');
     if (zoom && zoom.src) {
-      $('mediaPreviewImg').src = zoom.src;
-      $('mediaPreviewTitle').textContent = zoom.dataset.caption || zoom.alt || 'Xem ảnh';
-      $('mediaPreviewDialog').showModal();
+      openImagePreview(zoom.src, zoom.dataset.caption || zoom.alt || 'Xem ảnh');
+      return;
+    }
+    const vidBtn = e.target.closest('[data-preview-video]');
+    if (vidBtn) {
+      const [sceneId, vidId] = vidBtn.dataset.previewVideo.split('|');
+      openVideoPreview(sceneId, vidId);
     }
   });
+}
+
+function openImagePreview(src, title) {
+  const vid = $('mediaPreviewVideo');
+  vid.pause();
+  vid.hidden = true;
+  $('mediaPreviewActions').hidden = true;
+  const img = $('mediaPreviewImg');
+  img.src = src;
+  img.hidden = false;
+  $('mediaPreviewTitle').textContent = title || 'Xem ảnh';
+  $('mediaPreviewDialog').showModal();
+}
+
+function openVideoPreview(sceneId, vidId) {
+  const scene = (state.project?.scenes || []).find((s) => s.id === sceneId);
+  const v = (scene?.videos || []).find((x) => x.id === vidId);
+  if (!scene || !v) return;
+
+  const url = projectFileUrl(state.project.id, 'videos', v.filename);
+  const dlUrl = projectFileUrl(state.project.id, 'videos', v.filename, true);
+  const isSel = (scene.selectedVideoIds || []).includes(vidId);
+  const img = scene.keyframeImages.find((x) => x.id === scene.selectedImageId) || scene.keyframeImages[0];
+
+  state.modalVideoCtx = { sceneId, vidId };
+  $('mediaPreviewImg').hidden = true;
+  const vid = $('mediaPreviewVideo');
+  vid.poster = img ? projectFileUrl(state.project.id, 'images', img.filename) : '';
+  vid.src = url;
+  vid.hidden = false;
+  $('mediaPreviewTitle').textContent = `Cảnh ${scene.order} · Video ngắn #${v.variantIndex || 1} (${fmtSec(v.durationSec)})`;
+  $('btnModalToggleSelectVid').textContent = isSel ? '✓ Đã chọn ghép (bấm để bỏ)' : 'Chọn ghép Video Lớn';
+  $('btnModalToggleSelectVid').className = `btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}`;
+  $('btnModalDownloadVid').href = dlUrl;
+  $('mediaPreviewActions').hidden = false;
+  $('mediaPreviewDialog').showModal();
+  vid.play().catch(() => {});
 }
 
 // ---- Project Sync ----
@@ -319,6 +385,163 @@ function pacingBadgeHtml(scene) {
   return `<span class="badge badge-free">Giọng ~${est}s / ${dur}s (Khớp nhịp ✓)</span>`;
 }
 
+function queueBadgeHtml(sceneId) {
+  const q = state.queue?.byScene?.[sceneId];
+  if (!q) return '';
+  if (q.status === 'queued') {
+    const pos = q.queuePosition ? ` #${q.queuePosition}` : '';
+    return `<span class="badge badge-warn">⏳ Hàng chờ${pos}</span>`;
+  }
+  if (q.status === 'submitting') {
+    return `<span class="badge badge-mascot">🚀 Đang gửi Flow...</span>`;
+  }
+  if (q.status === 'rendering_video') {
+    return `<span class="badge badge-mascot">🎬 Đang render MP4...</span>`;
+  }
+  return '';
+}
+
+function buildImagesStripHtml(scene) {
+  const imgs = scene.keyframeImages || [];
+  if (!imgs.length) {
+    return '<span class="muted">Chưa có ảnh khung hình. Bấm "⚡ Render 1 thể" để tự tạo ảnh → tự gắn làm tham chiếu → video.</span>';
+  }
+  return imgs
+    .map((img) => {
+      const isSel = img.id === scene.selectedImageId;
+      const url = projectFileUrl(state.project.id, 'images', img.filename);
+      return `
+        <div class="media-tile ${isSel ? 'selected' : ''}">
+          <img src="${url}" alt="Khung hình cảnh ${scene.order}" class="zoomable" data-caption="Cảnh ${scene.order} · Ảnh khung hình" />
+          <div class="media-tile-foot">
+            <button type="button" class="btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}" data-select-img="${scene.id}|${img.id}">
+              ${isSel ? '✓ Khung gốc' : 'Chọn'}
+            </button>
+          </div>
+        </div>`;
+    })
+    .join('');
+}
+
+function buildVideosStripHtml(scene) {
+  const vids = scene.videos || [];
+  if (!vids.length) {
+    return '<span class="muted">Chưa có video ngắn. Bấm "⚡ Render 1 thể" hoặc "Tạo video ngắn" (tự tạo ảnh trước nếu chưa có).</span>';
+  }
+  const posterImg = scene.keyframeImages.find((x) => x.id === scene.selectedImageId) || scene.keyframeImages[0];
+  const posterUrl = posterImg ? projectFileUrl(state.project.id, 'images', posterImg.filename) : '';
+  return vids
+    .map((v) => {
+      const isSel = (scene.selectedVideoIds || []).includes(v.id);
+      const url = projectFileUrl(state.project.id, 'videos', v.filename);
+      return `
+        <div class="media-tile ${isSel ? 'selected-video' : ''}">
+          <video src="${url}" poster="${posterUrl}" controls preload="metadata" playsinline></video>
+          <div class="media-tile-foot">
+            <span>#${v.variantIndex || 1} · ${fmtSec(v.durationSec)}</span>
+            <div class="media-tile-btns">
+              <button type="button" class="btn btn-ghost btn-sm" data-preview-video="${scene.id}|${v.id}" title="Phóng to xem thử MP4">🔍 Xem lớn</button>
+              <button type="button" class="btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}" data-toggle-vid="${scene.id}|${v.id}">
+                ${isSel ? '✓ Ghép' : 'Chọn ghép'}
+              </button>
+            </div>
+          </div>
+        </div>`;
+    })
+    .join('');
+}
+
+function imageSig(scene) {
+  return `${(scene.keyframeImages || []).map((i) => i.id).join(',')}|${scene.selectedImageId || ''}`;
+}
+
+function videoSig(scene) {
+  const posterImg = scene.keyframeImages.find((x) => x.id === scene.selectedImageId) || scene.keyframeImages[0];
+  return `${(scene.videos || []).map((v) => v.id).join(',')}|${(scene.selectedVideoIds || []).join(',')}|${posterImg?.id || ''}`;
+}
+
+function bindImageStripEvents(strip) {
+  strip.querySelectorAll('[data-select-img]').forEach((btn) => {
+    btn.onclick = async () => {
+      const [sceneId, imgId] = btn.dataset.selectImg.split('|');
+      const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/scenes/${sceneId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ selectedImageId: imgId }),
+      });
+      state.project = res.project;
+      syncScenesDOM();
+    };
+  });
+}
+
+function bindVideoStripEvents(strip) {
+  strip.querySelectorAll('[data-toggle-vid]').forEach((btn) => {
+    btn.onclick = () => toggleSceneVideoSelection(...btn.dataset.toggleVid.split('|'));
+  });
+}
+
+function syncScenesDOM() {
+  const container = $('scenesContainer');
+  const scenes = state.project?.scenes || [];
+  $('storyboardEmpty').hidden = scenes.length > 0;
+  if (scenes.length === 0) {
+    container.innerHTML = '';
+    return;
+  }
+
+  const existingCards = Array.from(container.querySelectorAll('.scene-card'));
+  const sameOrder =
+    existingCards.length === scenes.length &&
+    existingCards.every((el, idx) => el.dataset.sceneId === scenes[idx].id);
+
+  if (!sameOrder) {
+    renderScenes();
+    return;
+  }
+
+  for (const scene of scenes) {
+    const card = container.querySelector(`.scene-card[data-scene-id="${CSS.escape(scene.id)}"]`);
+    if (!card) continue;
+
+    const badgesEl = card.querySelector('[data-role="status-badges"]');
+    if (badgesEl) {
+      badgesEl.innerHTML = `${statusBadgeHtml(scene)} ${queueBadgeHtml(scene.id)} ${pacingBadgeHtml(scene)}`;
+    }
+
+    const alertsEl = card.querySelector('[data-role="scene-alerts"]');
+    if (alertsEl) {
+      alertsEl.innerHTML =
+        `${scene.notice ? `<div class="scene-notice">ℹ️ ${escapeHtml(scene.notice)}</div>` : ''}` +
+        `${scene.lastError ? `<div class="scene-error">⚠ ${escapeHtml(scene.lastError)}</div>` : ''}`;
+    }
+
+    const imgCount = card.querySelector('[data-role="img-count"]');
+    if (imgCount) imgCount.textContent = String(scene.keyframeImages?.length || 0);
+    const vidCount = card.querySelector('[data-role="vid-count"]');
+    if (vidCount) vidCount.textContent = String(scene.videos?.length || 0);
+
+    const imgStrip = card.querySelector('[data-role="image-strip"]');
+    const newImgSig = imageSig(scene);
+    if (imgStrip && imgStrip.dataset.sig !== newImgSig) {
+      imgStrip.dataset.sig = newImgSig;
+      imgStrip.innerHTML = buildImagesStripHtml(scene);
+      bindImageStripEvents(imgStrip);
+    }
+
+    const vidStrip = card.querySelector('[data-role="video-strip"]');
+    const newVidSig = videoSig(scene);
+    if (vidStrip && vidStrip.dataset.sig !== newVidSig) {
+      // Never destroy an actively playing video mid-playback
+      const isPlaying = Array.from(vidStrip.querySelectorAll('video')).some((v) => !v.paused && !v.ended);
+      if (!isPlaying) {
+        vidStrip.dataset.sig = newVidSig;
+        vidStrip.innerHTML = buildVideosStripHtml(scene);
+        bindVideoStripEvents(vidStrip);
+      }
+    }
+  }
+}
+
 function renderScenes() {
   const container = $('scenesContainer');
   const scenes = state.project?.scenes || [];
@@ -333,50 +556,21 @@ function renderScenes() {
 
   container.innerHTML = scenes
     .map((scene) => {
-      const imagesHtml = (scene.keyframeImages || [])
-        .map((img) => {
-          const isSel = img.id === scene.selectedImageId;
-          const url = projectFileUrl(state.project.id, 'images', img.filename);
-          return `
-            <div class="media-tile ${isSel ? 'selected' : ''}">
-              <img src="${url}" alt="Khung hình cảnh ${scene.order}" class="zoomable" data-caption="Cảnh ${scene.order} · Ảnh khung hình" />
-              <div class="media-tile-foot">
-                <button type="button" class="btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}" data-select-img="${scene.id}|${img.id}">
-                  ${isSel ? '✓ Khung gốc' : 'Chọn'}
-                </button>
-              </div>
-            </div>`;
-        })
-        .join('');
-
-      const videosHtml = (scene.videos || [])
-        .map((v) => {
-          const isSel = (scene.selectedVideoIds || []).includes(v.id);
-          const url = projectFileUrl(state.project.id, 'videos', v.filename);
-          return `
-            <div class="media-tile ${isSel ? 'selected-video' : ''}">
-              <video src="${url}" controls preload="metadata"></video>
-              <div class="media-tile-foot">
-                <span>#${v.variantIndex || 1} · ${fmtSec(v.durationSec)}</span>
-                <button type="button" class="btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}" data-toggle-vid="${scene.id}|${v.id}">
-                  ${isSel ? '✓ Ghép' : 'Chọn ghép'}
-                </button>
-              </div>
-            </div>`;
-        })
-        .join('');
-
       return `
         <article class="scene-card" data-scene-id="${escapeHtml(scene.id)}">
           <div class="scene-head">
             <div class="scene-title">
               <span class="scene-num">Cảnh ${scene.order}</span>
-              ${statusBadgeHtml(scene)}
-              ${pacingBadgeHtml(scene)}
+              <span data-role="status-badges" class="row-gap" style="flex-wrap:wrap">
+                ${statusBadgeHtml(scene)}
+                ${queueBadgeHtml(scene.id)}
+                ${pacingBadgeHtml(scene)}
+              </span>
             </div>
-            <div class="row-gap">
+            <div class="row-gap" style="flex-wrap:wrap">
+              <button type="button" class="btn btn-primary btn-sm" data-render-oneshot="${scene.id}" title="Tự tạo ảnh khung hình → tự lấy ảnh đó làm tham chiếu → tạo video ngắn Veo 3">⚡ Render 1 thể</button>
               <button type="button" class="btn btn-secondary btn-sm" data-gen-scene-img="${scene.id}">Tạo ảnh</button>
-              <button type="button" class="btn btn-primary btn-sm" data-gen-scene-vid="${scene.id}">Tạo video ngắn</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-gen-scene-vid="${scene.id}">Tạo video ngắn</button>
               <button type="button" class="btn btn-ghost btn-sm" data-del-scene="${scene.id}" title="Xóa cảnh">🗑</button>
             </div>
           </div>
@@ -423,34 +617,36 @@ function renderScenes() {
                 <textarea class="textarea textarea-sm" data-field="videoPrompt" data-scene="${scene.id}">${escapeHtml(scene.videoPrompt)}</textarea>
               </details>
 
-              ${scene.notice ? `<div class="scene-notice">ℹ️ ${escapeHtml(scene.notice)}</div>` : ''}
-              ${scene.lastError ? `<div class="scene-error">⚠ ${escapeHtml(scene.lastError)}</div>` : ''}
+              <div data-role="scene-alerts">
+                ${scene.notice ? `<div class="scene-notice">ℹ️ ${escapeHtml(scene.notice)}</div>` : ''}
+                ${scene.lastError ? `<div class="scene-error">⚠ ${escapeHtml(scene.lastError)}</div>` : ''}
+              </div>
             </div>
 
             <div class="stack">
               <div class="media-section">
                 <div class="media-head">
-                  <strong>1) Ảnh khung hình (${scene.keyframeImages?.length || 0})</strong>
+                  <strong>1) Ảnh khung hình (<span data-role="img-count">${scene.keyframeImages?.length || 0}</span>)</strong>
                   <label class="btn btn-ghost btn-sm file-btn">
                     ↑ Tải ảnh lên
                     <input type="file" accept="image/*" hidden data-upload-img="${scene.id}" />
                   </label>
                 </div>
-                <div class="media-strip">
-                  ${imagesHtml || '<span class="muted">Chưa có ảnh khung hình. Bấm "Tạo ảnh" hoặc tải ảnh có sẵn lên.</span>'}
+                <div class="media-strip" data-role="image-strip" data-sig="${escapeHtml(imageSig(scene))}">
+                  ${buildImagesStripHtml(scene)}
                 </div>
               </div>
 
               <div class="media-section">
                 <div class="media-head">
-                  <strong>2) Video ngắn Veo 3 (${scene.videos?.length || 0})</strong>
+                  <strong>2) Video ngắn Veo 3 (<span data-role="vid-count">${scene.videos?.length || 0}</span>)</strong>
                   <label class="btn btn-ghost btn-sm file-btn">
                     ↑ Tải video MP4
                     <input type="file" accept="video/mp4,video/webm,video/quicktime" hidden data-upload-vid="${scene.id}" />
                   </label>
                 </div>
-                <div class="media-strip">
-                  ${videosHtml || '<span class="muted">Chưa có video ngắn. Sau khi có ảnh khung hình, bấm "Tạo video ngắn".</span>'}
+                <div class="media-strip" data-role="video-strip" data-sig="${escapeHtml(videoSig(scene))}">
+                  ${buildVideosStripHtml(scene)}
                 </div>
               </div>
             </div>
@@ -500,28 +696,19 @@ function bindSceneEvents(container) {
     };
   });
 
-  container.querySelectorAll('[data-select-img]').forEach((btn) => {
-    btn.onclick = async () => {
-      const [sceneId, imgId] = btn.dataset.selectImg.split('|');
-      const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/scenes/${sceneId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ selectedImageId: imgId }),
-      });
-      state.project = res.project;
-      renderScenes();
-    };
-  });
+  container.querySelectorAll('[data-role="image-strip"]').forEach(bindImageStripEvents);
+  container.querySelectorAll('[data-role="video-strip"]').forEach(bindVideoStripEvents);
 
-  container.querySelectorAll('[data-toggle-vid]').forEach((btn) => {
-    btn.onclick = () => toggleSceneVideoSelection(...btn.dataset.toggleVid.split('|'));
+  container.querySelectorAll('[data-render-oneshot]').forEach((btn) => {
+    btn.onclick = () => enqueueScenes('one_shot', [btn.dataset.renderOneshot]);
   });
 
   container.querySelectorAll('[data-gen-scene-img]').forEach((btn) => {
-    btn.onclick = () => startJob(`/api/projects/${encodeURIComponent(state.project.id)}/jobs/keyframes`, { sceneIds: [btn.dataset.genSceneImg] });
+    btn.onclick = () => enqueueScenes('keyframes', [btn.dataset.genSceneImg]);
   });
 
   container.querySelectorAll('[data-gen-scene-vid]').forEach((btn) => {
-    btn.onclick = () => startJob(`/api/projects/${encodeURIComponent(state.project.id)}/jobs/videos`, { sceneIds: [btn.dataset.genSceneVid] });
+    btn.onclick = () => enqueueScenes('videos', [btn.dataset.genSceneVid]);
   });
 
   container.querySelectorAll('[data-del-scene]').forEach((btn) => {
@@ -591,7 +778,7 @@ async function toggleSceneVideoSelection(sceneId, vidId) {
     body: JSON.stringify({ selectedVideoIds: [...cur] }),
   });
   state.project = res.project;
-  renderScenes();
+  syncScenesDOM();
   renderGalleryAndTimeline();
   updateTabCounters();
 }
@@ -611,6 +798,8 @@ function renderGalleryAndTimeline() {
   gallery.innerHTML = scenes
     .map((scene) => {
       const vids = scene.videos || [];
+      const posterImg = scene.keyframeImages.find((x) => x.id === scene.selectedImageId) || scene.keyframeImages[0];
+      const posterUrl = posterImg ? projectFileUrl(state.project.id, 'images', posterImg.filename) : '';
       const grid = vids.length
         ? vids
             .map((v) => {
@@ -618,12 +807,15 @@ function renderGalleryAndTimeline() {
               const url = projectFileUrl(state.project.id, 'videos', v.filename);
               return `
                 <div class="media-tile ${isSel ? 'selected-video' : ''}">
-                  <video src="${url}" controls preload="metadata"></video>
+                  <video src="${url}" poster="${posterUrl}" controls preload="metadata" playsinline></video>
                   <div class="media-tile-foot">
                     <span>Clip #${v.variantIndex || 1} · ${fmtSec(v.durationSec)}</span>
-                    <button type="button" class="btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}" data-gallery-toggle="${scene.id}|${v.id}">
-                      ${isSel ? '✓ Đã chọn' : 'Chọn'}
-                    </button>
+                    <div class="media-tile-btns">
+                      <button type="button" class="btn btn-ghost btn-sm" data-preview-video="${scene.id}|${v.id}" title="Xem lớn">🔍</button>
+                      <button type="button" class="btn btn-sm ${isSel ? 'btn-primary' : 'btn-secondary'}" data-gallery-toggle="${scene.id}|${v.id}">
+                        ${isSel ? '✓ Đã chọn' : 'Chọn'}
+                      </button>
+                    </div>
                   </div>
                 </div>`;
             })
@@ -709,10 +901,139 @@ function renderMasterOutput() {
     );
 }
 
-// ---- Jobs Polling ----
+// ---- FIFO Queue & Background Jobs Polling ----
+async function enqueueScenes(mode, sceneIds = null) {
+  if (!state.project) return;
+  try {
+    const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/queue`, {
+      method: 'POST',
+      body: JSON.stringify({ mode, sceneIds }),
+    });
+    state.queue = res.queue || state.queue;
+    renderQueueBanner();
+    syncScenesDOM();
+
+    const modeLabel =
+      mode === 'one_shot' ? 'Render 1 thể (Ảnh → Video)' : mode === 'keyframes' ? 'Tạo ảnh khung hình' : 'Tạo video ngắn';
+    if (res.added?.length === 1) {
+      showToast(`Đã đưa Cảnh ${res.added[0].sceneOrder} (${modeLabel}) vào hàng chờ!`, 'ok', 3200);
+    } else if (res.added?.length > 1) {
+      showToast(`Đã đưa ${res.added.length} phân cảnh (${modeLabel}) vào hàng chờ!`, 'ok', 3800);
+    } else if (res.skipped?.length > 0) {
+      showToast('Phân cảnh này đang nằm trong hàng chờ / đang xử lý rồi.', 'info', 3000);
+    }
+    scheduleQueuePoll(1000);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function renderQueueBanner() {
+  const banner = $('jobBanner');
+  const chipsEl = $('queueChipsStrip');
+  const q = state.queue || { running: false, activeItems: [] };
+
+  // Prefer displaying Assemble job message if active alongside or alone
+  if (state.activeJobId && !q.running) {
+    chipsEl.hidden = true;
+    return;
+  }
+
+  if (!q.running && !state.activeJobId) {
+    banner.hidden = true;
+    chipsEl.hidden = true;
+    return;
+  }
+
+  banner.hidden = false;
+  if (q.running) {
+    $('jobMessage').textContent = q.message || `Đang xử lý hàng chờ (${q.activeCount} cảnh)...`;
+    const pct = Math.min(100, Math.max(0, Number(q.progress) || 0));
+    $('jobProgressFill').style.width = `${pct}%`;
+    $('jobPct').textContent = `${pct}%`;
+  }
+
+  const activeItems = q.activeItems || [];
+  if (activeItems.length > 0) {
+    chipsEl.hidden = false;
+    chipsEl.innerHTML = activeItems
+      .map((item) => {
+        const cls =
+          item.status === 'submitting' ? 'is-submitting' : item.status === 'rendering_video' ? 'is-rendering' : 'is-queued';
+        const icon =
+          item.status === 'submitting' ? '🚀' : item.status === 'rendering_video' ? '🎬' : `⏳#${item.queuePosition || ''}`;
+        const label = item.mode === 'one_shot' ? '1 thể' : item.mode === 'keyframes' ? 'Ảnh' : 'Video';
+        return `
+          <span class="queue-chip ${cls}" title="${escapeHtml(item.message || '')}">
+            <span>${icon} Cảnh ${item.sceneOrder} (${label})</span>
+            <button type="button" class="queue-chip-cancel" data-cancel-queue-item="${escapeHtml(item.id)}" aria-label="Hủy Cảnh ${item.sceneOrder}">✕</button>
+          </span>`;
+      })
+      .join('');
+    chipsEl.querySelectorAll('[data-cancel-queue-item]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const res = await api(`/api/queue/${encodeURIComponent(btn.dataset.cancelQueueItem)}/cancel`, { method: 'POST' });
+          state.queue = res.queue || state.queue;
+          renderQueueBanner();
+          syncScenesDOM();
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      };
+    });
+  } else {
+    chipsEl.hidden = true;
+    chipsEl.innerHTML = '';
+  }
+}
+
+function scheduleQueuePoll(delayMs = 1800) {
+  clearTimeout(state.queueTimer);
+  state.queueTimer = setTimeout(pollQueue, delayMs);
+}
+
+async function pollQueue() {
+  try {
+    const res = await api('/api/queue');
+    const wasRunning = Boolean(state.queue?.running);
+    const prevDone = state.queue?.doneCount || 0;
+    const prevFailed = state.queue?.failedCount || 0;
+    state.queue = res.queue || state.queue;
+    renderQueueBanner();
+
+    if (state.project && (state.queue.running || wasRunning)) {
+      const pRes = await api(`/api/projects/${encodeURIComponent(state.project.id)}`);
+      state.project = pRes.project;
+      if (state.activeTab === 'storyboard') {
+        syncScenesDOM();
+      } else if (state.activeTab === 'assemble') {
+        // Avoid tearing down playing gallery videos unnecessarily while queue runs
+        const isPlayingGallery = Array.from($('galleryContainer').querySelectorAll('video')).some((v) => !v.paused && !v.ended);
+        if (!isPlayingGallery) renderGalleryAndTimeline();
+      }
+      updateTabCounters();
+    }
+
+    if (state.queue.doneCount > prevDone && !state.queue.running && wasRunning) {
+      showToast('Hàng chờ render đã hoàn tất!', 'ok', 5000);
+    } else if (state.queue.failedCount > prevFailed) {
+      const latestFail = (state.queue.items || []).filter((t) => t.status === 'failed').at(-1);
+      if (latestFail?.error) showToast(`Cảnh ${latestFail.sceneOrder}: ${latestFail.error}`, 'error', 6500);
+    }
+
+    if (state.queue.running) {
+      scheduleQueuePoll(1800);
+    }
+  } catch {
+    if (state.queue?.running) scheduleQueuePoll(3000);
+  }
+}
+
 async function startJob(url, body = {}) {
   try {
     const res = await api(url, { method: 'POST', body: JSON.stringify(body) });
+    if (!res.job) return;
     state.activeJobId = res.job.id;
     showJobBanner(res.job);
     pollJob();
@@ -730,9 +1051,9 @@ function showJobBanner(job) {
 }
 
 function hideJobBanner() {
-  $('jobBanner').hidden = true;
   state.activeJobId = null;
   clearTimeout(state.jobTimer);
+  renderQueueBanner();
 }
 
 async function pollJob() {
@@ -740,13 +1061,10 @@ async function pollJob() {
   try {
     const { job } = await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}`);
     showJobBanner(job);
-    // Refresh live scenes during long runs
     if (state.project) {
       const pRes = await api(`/api/projects/${encodeURIComponent(state.project.id)}`);
       state.project = pRes.project;
-      if (state.activeTab === 'storyboard') renderScenes();
       if (state.activeTab === 'assemble') {
-        renderGalleryAndTimeline();
         renderMasterOutput();
       }
       updateTabCounters();
@@ -759,8 +1077,6 @@ async function pollJob() {
 
     if (job.status === 'done') {
       showToast(job.message || 'Tác vụ hoàn tất!', 'ok', 6000);
-      renderScenes();
-      renderGalleryAndTimeline();
       renderMasterOutput();
       updateTabCounters();
     } else if (job.status === 'failed') {
@@ -772,6 +1088,115 @@ async function pollJob() {
   } catch (err) {
     showToast(err.message, 'error');
     hideJobBanner();
+  }
+}
+
+// ---- GitHub Commit Self-Updater ----
+function fmtDateShort(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleString('vi-VN');
+  } catch {
+    return String(iso);
+  }
+}
+
+async function checkUpdates({ silent = false } = {}) {
+  if (!silent) {
+    $('updRemoteStatus').textContent = 'Đang kết nối GitHub...';
+    $('updFeedback').hidden = true;
+    $('btnApplyUpdate').disabled = true;
+  }
+  try {
+    const st = await api('/api/updater/check');
+    state.updaterStatus = st;
+    const dot = $('updateDot');
+    const pill = $('btnOpenUpdater');
+    if (st.hasUpdate) {
+      dot.className = 'dot pulse';
+      pill.classList.add('has-update');
+      $('updaterPillText').textContent = `🔄 Có bản mới (${st.remoteCommit.shortSha})`;
+    } else {
+      dot.className = 'dot ok';
+      pill.classList.remove('has-update');
+      $('updaterPillText').textContent = `v${st.currentVersion} · ${st.localShortSha}`;
+    }
+
+    $('updLocalVersion').textContent = `v${st.currentVersion} (${st.updateMode === 'git' ? 'Git' : 'EXE'})`;
+    $('updLocalSha').textContent = st.localShortSha || 'unknown';
+    $('updLocalMsg').textContent = st.localCommitMessage || (st.localCommitDate ? fmtDateShort(st.localCommitDate) : '');
+
+    $('updRemoteStatus').textContent = st.hasUpdate ? '🎉 Đã có commit mới!' : '✓ Đang ở commit mới nhất';
+    $('updRemoteSha').textContent = st.remoteCommit.shortSha || '—';
+    $('updRemoteMsg').textContent = `${st.remoteCommit.message || ''} ${st.remoteCommit.date ? `(${fmtDateShort(st.remoteCommit.date)})` : ''}`.trim();
+
+    $('btnApplyUpdate').disabled = !st.hasUpdate;
+
+    const linksEl = $('updReleaseLinks');
+    const exeAssets = (st.latestRelease?.assets || []).filter((a) => /\.exe$/i.test(a.name));
+    if (exeAssets.length > 0) {
+      linksEl.hidden = false;
+      linksEl.innerHTML = exeAssets
+        .map((a) => `<a class="btn btn-ghost btn-sm" href="${escapeHtml(a.downloadUrl)}" target="_blank" rel="noopener">⬇ ${escapeHtml(a.name)}</a>`)
+        .join('');
+    } else {
+      linksEl.hidden = true;
+    }
+
+    if (!silent && !st.hasUpdate) {
+      showToast(`Bạn đang dùng phiên bản mới nhất (${st.remoteCommit.shortSha}).`, 'ok', 3500);
+    }
+    return st;
+  } catch (err) {
+    if (!silent) {
+      $('updRemoteStatus').textContent = 'Không kiểm tra được GitHub';
+      $('updFeedback').hidden = false;
+      $('updFeedback').textContent = `⚠ ${err.message}`;
+    }
+    return null;
+  }
+}
+
+async function pollUntilServerBack(maxTries = 35) {
+  for (let i = 0; i < maxTries; i++) {
+    await new Promise((r) => setTimeout(r, 900));
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      if (res.ok) return true;
+    } catch {
+      // still restarting
+    }
+  }
+  return false;
+}
+
+async function applyUpdateNow() {
+  const btn = $('btnApplyUpdate');
+  btn.disabled = true;
+  const fb = $('updFeedback');
+  fb.hidden = false;
+  fb.textContent = 'Đang tải & áp dụng commit mới nhất từ GitHub... Vui lòng chờ giây lát.';
+  try {
+    const force = Boolean(state.queue?.running && confirm('Đang có cảnh trong hàng chờ. Bạn muốn dừng hàng chờ để cập nhật ngay?'));
+    if (state.queue?.running && !force) {
+      btn.disabled = false;
+      fb.hidden = true;
+      return;
+    }
+    const res = await api('/api/updater/apply', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    });
+    fb.textContent = `✓ ${res.message} Đang nạp lại giao diện...`;
+    const back = await pollUntilServerBack();
+    if (back) {
+      window.location.reload();
+    } else {
+      fb.textContent = 'Đã cập nhật xong! Vui lòng tắt và mở lại ứng dụng để sử dụng bản mới.';
+    }
+  } catch (err) {
+    fb.textContent = `⚠ ${err.message}`;
+    btn.disabled = false;
   }
 }
 
@@ -889,6 +1314,13 @@ async function init() {
     showToast('Đã xóa dự án.', 'info');
   };
 
+  $('btnOpenUpdater').onclick = async () => {
+    $('updaterDialog').showModal();
+    await checkUpdates({ silent: false });
+  };
+  $('btnCheckUpdateAgain').onclick = () => checkUpdates({ silent: false });
+  $('btnApplyUpdate').onclick = applyUpdateNow;
+
   $('btnOpenAccounts').onclick = async () => {
     await refreshAccounts();
     $('accountDialog').showModal();
@@ -955,12 +1387,9 @@ async function init() {
     updateTabCounters();
   };
 
-  $('btnGenAllKeyframes').onclick = () =>
-    startJob(`/api/projects/${encodeURIComponent(state.project.id)}/jobs/keyframes`);
-  $('btnGenAllVideos').onclick = () =>
-    startJob(`/api/projects/${encodeURIComponent(state.project.id)}/jobs/videos`);
-  $('btnAutoPipeline').onclick = () =>
-    startJob(`/api/projects/${encodeURIComponent(state.project.id)}/jobs/auto-pipeline`);
+  $('btnRenderAllOneShot').onclick = () => enqueueScenes('one_shot', null);
+  $('btnGenAllKeyframes').onclick = () => enqueueScenes('keyframes', null);
+  $('btnGenAllVideos').onclick = () => enqueueScenes('videos', null);
   $('btnGoToAssemble').onclick = () => switchTab('assemble');
 
   $('btnAutoPickFirst').onclick = async () => {
@@ -1009,13 +1438,28 @@ async function init() {
     });
 
   $('btnCancelJob').onclick = async () => {
-    if (!state.activeJobId) return;
-    await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: 'POST' }).catch(() => {});
+    if (state.queue?.running) {
+      const res = await api('/api/queue/cancel-all', { method: 'POST' }).catch(() => null);
+      if (res?.queue) {
+        state.queue = res.queue;
+        renderQueueBanner();
+        syncScenesDOM();
+      }
+      showToast('Đã dừng toàn bộ hàng chờ.', 'info');
+    }
+    if (state.activeJobId) {
+      await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: 'POST' }).catch(() => {});
+    }
   };
 
   // Load initial data
   try {
     state.health = await api('/api/health');
+    if (state.health.queue) {
+      state.queue = state.health.queue;
+      renderQueueBanner();
+      if (state.queue.running) scheduleQueuePoll(1200);
+    }
     if (!state.health.ffmpeg?.ok) {
       showToast('Cảnh báo: Chưa tìm thấy FFmpeg trên máy. Chức năng ghép video cần FFmpeg.', 'error', 9000);
     }
@@ -1028,6 +1472,8 @@ async function init() {
 
     await refreshAccounts();
     await loadProjects();
+    // Silent background update check
+    checkUpdates({ silent: true });
   } catch (err) {
     showToast(`Lỗi khởi tạo: ${err.message}`, 'error', 9000);
   }

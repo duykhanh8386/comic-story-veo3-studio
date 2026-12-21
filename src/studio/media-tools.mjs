@@ -60,12 +60,22 @@ export function resolveMediaBinaries({ forceRefresh = false } = {}) {
   const resolveOne = (tool, envKey) => {
     const envVal = process.env[envKey]?.trim();
     if (envVal && isUsableBinary(envVal)) return envVal;
+    const envBinDir = process.env.COMIC_STUDIO_BIN_DIR?.trim();
+    if (envBinDir) {
+      const extBin = path.join(envBinDir, exeName(tool));
+      if (isUsableBinary(extBin)) return extBin;
+    }
     if (process.resourcesPath) {
       const resBin = path.join(process.resourcesPath, 'bin', exeName(tool));
       if (isUsableBinary(resBin)) return resBin;
     }
     const localBin = path.join(APP_ROOT, 'bin', exeName(tool));
     if (isUsableBinary(localBin)) return localBin;
+    const bundledRoot = process.env.COMIC_STUDIO_BUNDLED_ROOT?.trim();
+    if (bundledRoot) {
+      const bundledBin = path.join(bundledRoot, 'bin', exeName(tool));
+      if (isUsableBinary(bundledBin)) return bundledBin;
+    }
     const winget = searchWingetFfmpeg(tool);
     if (winget) return winget;
     const onPath = findOnPath(tool);

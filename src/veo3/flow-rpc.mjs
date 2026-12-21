@@ -337,7 +337,123 @@ export async function checkFlowVideoStatus({ page, projectId, mediaId, signal })
   };
 }
 
-export async function fetchFlowAssetDetail({ page, projectId, mediaId, signal }) {
+const IMAGE_EXT_RE = /\.(?:jpe?g|png|webp|gif|bmp)(?:[?#]|$)/i;
+const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v)(?:[?#]|$)/i;
+const VIDEO_HOST_RE = /(?:flow-content\.google\/video\/|storage\.googleapis\.com|googleusercontent\.com|googlevideo\.com|aisandbox-pa\.googleapis\.com)/i;
+
+export function buildMediaRedirectUrl(mediaId) {
+  return `https://labs.google/fx/api/trpc/media.getMediaUrlRedirect?name=${encodeURIComponent(String(mediaId || '').trim())}`;
+}
+
+export function extractMediaUrlsFromFlowPayload(payload, mediaId = '') {
+  const videoUrls = [];
+  const imageUrls = [];
+  const seenVideo = new Set();
+  const seenImage = new Set();
+
+  const pushVideo = (url) => {
+    if (typeof url !== 'string') return;
+    const clean = url.trim();
+    if (!/^https?:\/\//i.test(clean) || clean.includes('batchexecute') || IMAGE_EXT_RE.test(clean)) return;
+    if (seenVideo.has(clean)) return;
+    seenVideo.add(clean);
+    videoUrls.push(clean);
+  };
+
+  const pushImage = (url) => {
+    if (typeof url !== 'string') return;
+    const clean = url.trim();
+    if (!/^https?:\/\//i.test(clean) || clean.includes('batchexecute') || VIDEO_EXT_RE.test(clean)) return;
+    if (seenImage.has(clean)) return;
+    seenImage.add(clean);
+    imageUrls.push(clean);
+  };
+
+  const walk = (node, contextKey = '', inVideoObj = false) => {
+    if (!node) return;
+    if (typeof node === 'string') {
+      const s = node.trim();
+      if (!/^https?:\/\//i.test(s) || s.includes('batchexecute')) return;
+      const keyLower = String(contextKey || '').toLowerCase();
+      if (/flow-content\.google\/video\//i.test(s) || keyLower === 'videouri' || keyLower === 'videourl') {
+        pushVideo(s);
+        return;
+      }
+      if (/flow-content\.google\/image\//i.test(s) || keyLower === 'imageuri' || keyLower === 'imageurl') {
+        pushImage(s);
+        return;
+      }
+      if (VIDEO_EXT_RE.test(s) || (inVideoObj && VIDEO_HOST_RE.test(s) && !IMAGE_EXT_RE.test(s))) {
+        pushVideo(s);
+        return;
+      }
+      if ((keyLower === 'downloadurl' || keyLower === 'signeduri' || keyLower === 'fifeurl' || keyLower === 'uri') && s.length > 16) {
+        if (inVideoObj || keyLower.includes('video')) pushVideo(s);
+        else if (VIDEO_HOST_RE.test(s) && !IMAGE_EXT_RE.test(s)) pushVideo(s);
+        else pushImage(s);
+        return;
+      }
+      if (VIDEO_HOST_RE.test(s) && !IMAGE_EXT_RE.test(s)) {
+        if (s.includes('/video/') || s.includes('video') || s.includes('mime=video') || s.includes('mp4')) {
+          pushVideo(s);
+        }
+      }
+      if (IMAGE_EXT_RE.test(s) || /flow-content\.google\/image\//i.test(s)) {
+        pushImage(s);
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach((item) => walk(item, contextKey, inVideoObj));
+      return;
+    }
+    if (typeof node === 'object') {
+      const obj = node;
+      const looksVideo =
+        inVideoObj ||
+        Boolean(obj.video || obj.generatedVideo || obj.videoUri || obj.videoUrl || String(obj.mimeType || '').startsWith('video/'));
+      for (const [k, v] of Object.entries(obj)) {
+        const kLower = k.toLowerCase();
+        walk(v, k, looksVideo || kLower.includes('video'));
+      }
+    }
+  };
+
+  walk(payload);
+
+  // Prefer URLs matching exact mediaId first
+  const cleanId = String(mediaId || '').replace(/_upsampled$/, '').toLowerCase();
+  if (cleanId) {
+    videoUrls.sort((a, b) => Number(b.toLowerCase().includes(cleanId)) - Number(a.toLowerCase().includes(cleanId)));
+    imageUrls.sort((a, b) => Number(b.toLowerCase().includes(cleanId)) - Number(a.toLowerCase().includes(cleanId)));
+  }
+
+  return { videoUrls, imageUrls };
+}
+
+async function findVideoUrlInDom(page, mediaId) {
+  if (!page || !mediaId) return null;
+  const cleanId = String(mediaId).replace(/_upsampled$/, '');
+  return page
+    .evaluate((id) => {
+      const videos = Array.from(document.querySelectorAll('video'));
+      for (const v of videos) {
+        const src = v.currentSrc || v.src || v.querySelector('source')?.src || '';
+        if (!/^https?:\/\//i.test(src)) continue;
+        if (src.includes(id)) return src;
+        let el = v.parentElement;
+        for (let depth = 0; depth < 6 && el; depth++) {
+          const htmlAttr = `${el.getAttribute('data-media-id') || ''} ${el.getAttribute('data-id') || ''} ${el.getAttribute('href') || ''}`;
+          if (htmlAttr.includes(id)) return src;
+          el = el.parentElement;
+        }
+      }
+      return null;
+    }, cleanId)
+    .catch(() => null);
+}
+
+export async function fetchFlowAssetDetail({ page, projectId, mediaId, signal, isVideo = false }) {
   const res = await callFlowRpcOnPage(page, {
     rpcId: 'as29s',
     sourcePath: `/project/${projectId}`,
@@ -348,49 +464,89 @@ export async function fetchFlowAssetDetail({ page, projectId, mediaId, signal })
     throw new FlowRpcError(`Không lấy được chi tiết media (HTTP ${res.status})`, res.status, res.text, 'as29s');
   }
   const payload = res.calls.find((c) => c.rpcId === 'as29s')?.payload;
-  const videoUrl = findMatchingString(
+  const strictVideoUrl = findMatchingString(
     payload,
     new RegExp(`^https?:\\/\\/flow-content\\.google\\/video\\/${UUID_PATTERN}(?:_upsampled)?`, 'i'),
   );
-  const imageUrl = findMatchingString(
+  const strictImageUrl = findMatchingString(
     payload,
     new RegExp(`^https?:\\/\\/flow-content\\.google\\/image\\/${UUID_PATTERN}(?:_upsampled)?`, 'i'),
   );
+  const extracted = extractMediaUrlsFromFlowPayload(payload, mediaId);
+
+  let videoUrl = strictVideoUrl || extracted.videoUrls[0] || undefined;
+  const imageUrl = strictImageUrl || extracted.imageUrls[0] || undefined;
+
+  if (!videoUrl && isVideo) {
+    const domUrl = await findVideoUrlInDom(page, mediaId);
+    if (domUrl) videoUrl = domUrl;
+  }
+
   const row = extractResultRows(payload)[0];
+  const resolvedMediaId = (row && UUID_UPSAMPLED_RE.test(String(row[0] ?? '')) ? row[0] : mediaId) || mediaId;
+
   return {
-    mediaId: (row && UUID_UPSAMPLED_RE.test(String(row[0] ?? '')) ? row[0] : mediaId) || mediaId,
+    mediaId: resolvedMediaId,
     projectId: (row && UUID_RE.test(String(row[1] ?? '')) ? row[1] : projectId) || projectId,
     workflowId: row && UUID_RE.test(String(row[2] ?? '')) ? row[2] : '',
-    imageUrl: imageUrl || undefined,
-    videoUrl: videoUrl || undefined,
+    imageUrl,
+    videoUrl,
+    redirectVideoUrl: buildMediaRedirectUrl(resolvedMediaId),
+    candidateVideoUrls: extracted.videoUrls,
+    candidateImageUrls: extracted.imageUrls,
     payload,
   };
 }
 
-export async function downloadMediaBufferFromFlowPage(page, mediaUrl, signal) {
+function isValidMediaBuffer(buf, contentType = '', minBytes = 4096) {
+  if (!buf || buf.length < minBytes) return false;
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/json')) return false;
+  const head = buf.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+  if (head.startsWith('<!doctype html') || head.startsWith('<html') || head.startsWith('{"error"')) {
+    return false;
+  }
+  return true;
+}
+
+export async function downloadMediaBufferFromFlowPage(page, mediaUrl, signal, { minBytes = 4096 } = {}) {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const ua = await page.evaluate(() => navigator.userAgent).catch(() => '');
   const direct = await fetch(mediaUrl, {
     headers: { Referer: FLOW_HOME_URL, ...(ua ? { 'User-Agent': ua } : {}) },
+    redirect: 'follow',
     signal,
   }).catch(() => null);
   if (direct?.ok) {
-    return Buffer.from(await direct.arrayBuffer());
+    const buf = Buffer.from(await direct.arrayBuffer());
+    if (isValidMediaBuffer(buf, direct.headers.get('content-type'), minBytes)) {
+      return buf;
+    }
   }
 
-  const dataUrl = await page.evaluate(async (url) => {
-    const r = await fetch(url, { credentials: 'include' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const pageFetch = await page.evaluate(async (url) => {
+    const r = await fetch(url, { credentials: 'include', redirect: 'follow' });
+    if (!r.ok) return { ok: false, status: r.status, contentType: '' };
+    const contentType = r.headers.get('content-type') || '';
     const blob = await r.blob();
-    return new Promise((resolve, reject) => {
+    const dataUrl = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result));
       reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
       reader.readAsDataURL(blob);
     });
+    return { ok: true, status: r.status, contentType, dataUrl };
   }, mediaUrl);
-  const idx = dataUrl.indexOf(',');
-  return Buffer.from(idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl, 'base64');
+
+  if (!pageFetch?.ok || !pageFetch.dataUrl) {
+    throw new Error(`Tải media thất bại (HTTP ${pageFetch?.status || 'unknown'}).`);
+  }
+  const idx = pageFetch.dataUrl.indexOf(',');
+  const buf = Buffer.from(idx >= 0 ? pageFetch.dataUrl.slice(idx + 1) : pageFetch.dataUrl, 'base64');
+  if (!isValidMediaBuffer(buf, pageFetch.contentType, minBytes)) {
+    throw new Error(`Dữ liệu media tải về không hợp lệ hoặc quá nhỏ (${buf.length} bytes, type=${pageFetch.contentType || 'unknown'}).`);
+  }
+  return buf;
 }
 
 export function writeBufferAtomically(destPath, buffer) {

@@ -1,5 +1,6 @@
+import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, shell } from 'electron';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -9,6 +10,81 @@ if (!app.requestSingleInstanceLock()) app.quit();
 
 let mainWindow = null;
 let webServer = null;
+let activePort = Number(process.env.PORT || 3200);
+let isRestartingServer = false;
+
+function readJsonIfExists(fp) {
+  try {
+    if (!fs.existsSync(fp)) return null;
+    return JSON.parse(fs.readFileSync(fp, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    return null;
+  }
+}
+
+function unlinkJunctionSafe(junctionPath) {
+  try {
+    const stat = fs.lstatSync(junctionPath);
+    if (stat.isSymbolicLink()) {
+      fs.unlinkSync(junctionPath);
+    }
+  } catch {
+    try {
+      if (fs.existsSync(junctionPath)) fs.rmdirSync(junctionPath);
+    } catch {
+      // ignore if not empty real dir
+    }
+  }
+}
+
+function ensureLiveNodeModulesJunction(liveDir) {
+  const srcModules = path.join(APP_ROOT, 'node_modules');
+  const dstModules = path.join(liveDir, 'node_modules');
+  if (!fs.existsSync(srcModules)) return;
+  try {
+    unlinkJunctionSafe(dstModules);
+    if (!fs.existsSync(dstModules)) {
+      fs.symlinkSync(srcModules, dstModules, process.platform === 'win32' ? 'junction' : 'dir');
+    }
+  } catch {
+    // ignore if already linked or unsupported
+  }
+}
+
+function resolveBootServerModule(forceLive = false) {
+  if (app.isPackaged) {
+    const liveDir = path.join(app.getPath('userData'), 'live-app');
+    const liveServer = path.join(liveDir, 'src', 'server.mjs');
+    const liveInfo = readJsonIfExists(path.join(liveDir, 'version-info.json'));
+    const bundledInfo = readJsonIfExists(path.join(APP_ROOT, 'version-info.json'));
+
+    const liveValid = fs.existsSync(liveServer) && Boolean(liveInfo?.commitSha);
+    const liveTime = Date.parse(liveInfo?.updatedAt || liveInfo?.commitDate || '') || 0;
+    const bundledTime = Date.parse(bundledInfo?.commitDate || bundledInfo?.builtAt || '') || 0;
+    const shouldUseLive = liveValid && (forceLive || liveTime > bundledTime);
+
+    if (shouldUseLive) {
+      ensureLiveNodeModulesJunction(liveDir);
+      return liveServer;
+    }
+  }
+  return path.join(APP_ROOT, 'src', 'server.mjs');
+}
+
+async function bootOrReloadServer({ forceLive = false } = {}) {
+  const prevServer = webServer;
+  const preferredPort = prevServer?.port || activePort;
+  if (prevServer) {
+    await prevServer.close().catch(() => {});
+    webServer = null;
+  }
+  const serverFile = resolveBootServerModule(forceLive);
+  const modUrl = `${pathToFileURL(serverFile).href}?v=${Date.now()}`;
+  const { startServer } = await import(modUrl);
+  webServer = await startServer({ port: preferredPort });
+  activePort = webServer.port;
+  return webServer;
+}
 
 function openExternal(url) {
   try {
@@ -34,11 +110,34 @@ app.on('before-quit', () => {
 
 app.whenReady().then(async () => {
   try {
-    if (app.isPackaged && !process.env.COMIC_STUDIO_DATA_DIR) {
-      process.env.COMIC_STUDIO_DATA_DIR = path.join(app.getPath('userData'), 'data');
+    process.env.COMIC_STUDIO_BUNDLED_ROOT = APP_ROOT;
+    if (app.isPackaged) {
+      if (!process.env.COMIC_STUDIO_DATA_DIR) {
+        process.env.COMIC_STUDIO_DATA_DIR = path.join(app.getPath('userData'), 'data');
+      }
+      process.env.COMIC_STUDIO_LIVE_APP_DIR = path.join(app.getPath('userData'), 'live-app');
+      process.env.COMIC_STUDIO_BIN_DIR = path.join(process.resourcesPath, 'bin');
     }
-    const { startServer } = await import('../src/server.mjs');
-    webServer = await startServer({ port: Number(process.env.PORT || 3200) });
+
+    webServer = await bootOrReloadServer();
+
+    process.on('comic-studio:apply-update', async (payload = {}) => {
+      if (isRestartingServer) return;
+      isRestartingServer = true;
+      try {
+        const useLive = Boolean(payload?.targetDir && payload.targetDir !== APP_ROOT);
+        const srv = await bootOrReloadServer({ forceLive: useLive });
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.loadURL(srv.origin);
+        }
+      } catch (err) {
+        console.error('Update reload failed:', err);
+        dialog.showErrorBox('Cập nhật cần khởi động lại', `Đã tải bản mới nhưng nạp lại thất bại. Vui lòng tắt và mở lại ứng dụng.\n\n${err?.message || err}`);
+      } finally {
+        isRestartingServer = false;
+      }
+    });
+
     mainWindow = new BrowserWindow({
       width: 1480,
       height: 920,

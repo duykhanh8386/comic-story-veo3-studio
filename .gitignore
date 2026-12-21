@@ -4,6 +4,7 @@
 /dist/
 /release/
 /out/
+/version-info.json
 .env
 .env.*
 *.log

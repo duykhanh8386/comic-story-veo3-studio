@@ -564,7 +564,8 @@ function buildApp() {
     try {
       const mode = String(req.body?.mode || 'one_shot');
       const sceneIds = Array.isArray(req.body?.sceneIds) ? req.body.sceneIds : null;
-      const result = renderQueue.enqueue({ projectId: req.params.id, sceneIds, mode });
+      const onlyPending = Boolean(req.body?.onlyPending);
+      const result = renderQueue.enqueue({ projectId: req.params.id, sceneIds, mode, onlyPending });
       res.status(202).json({ ok: true, ...result });
     } catch (err) {
       res.status(err.status || 400).json({ error: err.message });

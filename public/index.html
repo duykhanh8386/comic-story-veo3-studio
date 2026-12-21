@@ -162,8 +162,8 @@
                 <div>
                   <label for="imageModelSelect">Model tạo ảnh khung hình</label>
                   <select id="imageModelSelect" class="select">
-                    <option value="Nano Banana 3">Nano Banana 3 (Mới nhất)</option>
-                    <option value="Nano Banana Pro">Nano Banana Pro</option>
+                    <option value="Nano Banana 3">Nano Banana 3 · 0 tín dụng (Mới nhất - Khuyên dùng)</option>
+                    <option value="Nano Banana Pro">Nano Banana Pro (Tốn tín dụng)</option>
                     <option value="Nano Banana 2.1">Nano Banana 2.1</option>
                     <option value="Nano Banana 2 Lite">Nano Banana 2 Lite</option>
                   </select>
@@ -181,6 +181,9 @@
 
               <button id="btnPlanScript" class="btn btn-primary btn-lg" type="button">
                 Phân Tích Kịch Bản → Tạo Phân Cảnh &amp; Prompt Tự Động
+              </button>
+              <button id="btnPlanAndRenderAll" class="btn btn-accent btn-lg" type="button">
+                🚀 Phân Tích Kịch Bản &amp; Render 1 Thể Lần Lượt Tất Cả Cảnh Luôn
               </button>
             </div>
           </div>
@@ -264,16 +267,22 @@
 
     <!-- TAB 2: Storyboard (Keyframes -> Short Videos) -->
     <section id="panel-storyboard" class="tab-panel" role="tabpanel">
-      <div class="action-bar action-bar-sticky">
-        <div class="action-bar-left">
-          <button id="btnRenderAllOneShot" class="btn btn-primary" type="button">⚡ Render 1 Thể Toàn Bộ (Ảnh → Tự Tham Chiếu → Video)</button>
-          <button id="btnGenAllKeyframes" class="btn btn-secondary" type="button">1. Tạo Tất Cả Ảnh</button>
-          <button id="btnGenAllVideos" class="btn btn-secondary" type="button">2. Tạo Tất Cả Video Ngắn</button>
+      <div class="action-bar action-bar-sticky batch-bar">
+        <div class="batch-bar-main">
+          <div class="action-bar-left">
+            <button id="btnRenderAllOneShot" class="btn btn-primary btn-batch-hero" type="button">🚀 Render 1 Thể Tất Cả Các Cảnh (Chạy lần lượt)</button>
+            <button id="btnStopBatchInline" class="btn btn-danger" type="button" hidden>⏹ Dừng Hàng Chờ</button>
+            <button id="btnRerunAllOneShot" class="btn btn-secondary btn-sm" type="button" hidden>↻ Chạy lại tất cả</button>
+            <button id="btnGenAllKeyframes" class="btn btn-secondary btn-sm" type="button">1. Tạo tất cả ảnh</button>
+            <button id="btnGenAllVideos" class="btn btn-secondary btn-sm" type="button">2. Tạo tất cả video</button>
+          </div>
+          <div class="action-bar-right">
+            <span id="batchProgressBadge" class="badge badge-free">0/0 cảnh xong</span>
+            <button id="btnAddScene" class="btn btn-ghost btn-sm" type="button">+ Thêm cảnh</button>
+            <button id="btnGoToAssemble" class="btn btn-accent btn-sm" type="button">Sang Bước 3: Chọn Ghép Video Lớn →</button>
+          </div>
         </div>
-        <div class="action-bar-right">
-          <button id="btnAddScene" class="btn btn-ghost btn-sm" type="button">+ Thêm cảnh</button>
-          <button id="btnGoToAssemble" class="btn btn-accent" type="button">Sang Bước 3: Chọn Ghép Video Lớn →</button>
-        </div>
+        <div id="storyboardQueueRow" class="storyboard-queue-row" hidden></div>
       </div>
 
       <div id="storyboardEmpty" class="empty-state">

@@ -187,7 +187,7 @@ function collectSettingsFromUI() {
     videoModelTier: $('videoModelSelect').value || 'lite_low_priority',
     clipDurationSec: Number(getSegmentedValue('segDuration')) || 8,
     videoOutputCount: Number(getSegmentedValue('segVideoCount')) || 4,
-    imageModel: $('imageModelSelect').value || 'Nano Banana Pro',
+    imageModel: $('imageModelSelect').value || 'Nano Banana 3',
     imageOutputCount: Number(getSegmentedValue('segImageCount')) || 2,
     attachComicRef: $('chkAttachComicRef').checked,
     attachMascotRef: $('chkAttachMascotRef').checked,
@@ -276,7 +276,7 @@ function renderProject() {
   $('videoModelSelect').value = s.videoModelTier || 'lite_low_priority';
   setSegmentedValue('segDuration', s.clipDurationSec || 8);
   setSegmentedValue('segVideoCount', s.videoOutputCount || 4);
-  $('imageModelSelect').value = s.imageModel || 'Nano Banana Pro';
+  $('imageModelSelect').value = s.imageModel || 'Nano Banana 3';
   setSegmentedValue('segImageCount', s.imageOutputCount || 2);
 
   $('chkAttachComicRef').checked = s.attachComicRef !== false;
@@ -309,6 +309,100 @@ function updateTabCounters() {
   $('tabStoryboardMeta').textContent = `${scenes.length} cảnh · ${totalImgs} ảnh · ${totalVids} video`;
   $('tabAssembleMeta').textContent = `${selectedVids} clip đã chọn ghép`;
   $('selectionSummaryBadge').textContent = `${selectedVids} clip đã chọn`;
+  updateBatchBarUI();
+}
+
+function buildQueueChipsHtml(activeItems) {
+  return activeItems
+    .map((item) => {
+      const cls =
+        item.status === 'submitting' ? 'is-submitting' : item.status === 'rendering_video' ? 'is-rendering' : 'is-queued';
+      const icon =
+        item.status === 'submitting' ? '🚀' : item.status === 'rendering_video' ? '🎬' : `⏳#${item.queuePosition || ''}`;
+      const label = item.mode === 'one_shot' ? '1 thể' : item.mode === 'keyframes' ? 'Ảnh' : 'Video';
+      return `
+        <span class="queue-chip ${cls}" title="${escapeHtml(item.message || '')}">
+          <span>${icon} Cảnh ${item.sceneOrder} (${label})</span>
+          <button type="button" class="queue-chip-cancel" data-cancel-queue-item="${escapeHtml(item.id)}" aria-label="Hủy Cảnh ${item.sceneOrder}">✕</button>
+        </span>`;
+    })
+    .join('');
+}
+
+function bindQueueChipCancelButtons(container) {
+  container.querySelectorAll('[data-cancel-queue-item]').forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        const res = await api(`/api/queue/${encodeURIComponent(btn.dataset.cancelQueueItem)}/cancel`, { method: 'POST' });
+        state.queue = res.queue || state.queue;
+        renderQueueBanner();
+        syncScenesDOM();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    };
+  });
+}
+
+function updateBatchBarUI() {
+  const heroBtn = $('btnRenderAllOneShot');
+  const stopBtn = $('btnStopBatchInline');
+  const rerunBtn = $('btnRerunAllOneShot');
+  const badge = $('batchProgressBadge');
+  const queueRow = $('storyboardQueueRow');
+  if (!heroBtn || !badge) return;
+
+  const scenes = state.project?.scenes || [];
+  const total = scenes.length;
+  const doneCount = scenes.filter((s) => (s.videos?.length || 0) > 0).length;
+  const pendingCount = total - doneCount;
+
+  badge.textContent = `Đã xong ${doneCount}/${total} cảnh`;
+  badge.className = `badge ${total > 0 && pendingCount === 0 ? 'badge-success' : 'badge-free'}`;
+
+  heroBtn.disabled = total === 0;
+  if (total === 0) {
+    heroBtn.textContent = '🚀 Render 1 Thể Tất Cả Các Cảnh (Chạy lần lượt)';
+    heroBtn.dataset.batchMode = 'empty';
+  } else if (pendingCount > 0 && doneCount > 0) {
+    heroBtn.textContent = `🚀 Render 1 Thể ${pendingCount} Cảnh Chưa Xong (Chạy lần lượt)`;
+    heroBtn.dataset.batchMode = 'pending';
+  } else if (pendingCount > 0) {
+    heroBtn.textContent = `🚀 Render 1 Thể Tất Cả ${total} Cảnh (Chạy lần lượt 1 → ${total})`;
+    heroBtn.dataset.batchMode = 'pending';
+  } else {
+    heroBtn.textContent = `✓ Đã xong đủ ${total}/${total} cảnh · Bấm để chạy lại tất cả`;
+    heroBtn.dataset.batchMode = 'all_confirm';
+  }
+
+  if (rerunBtn) {
+    rerunBtn.hidden = !(total > 0 && doneCount > 0 && pendingCount > 0);
+    rerunBtn.textContent = `↻ Chạy lại cả ${total} cảnh`;
+  }
+
+  const q = state.queue || { running: false, activeItems: [] };
+  if (stopBtn) stopBtn.hidden = !q.running;
+
+  if (queueRow) {
+    if (!q.running) {
+      queueRow.hidden = true;
+      queueRow.innerHTML = '';
+    } else {
+      queueRow.hidden = false;
+      const pct = Math.min(100, Math.max(0, Number(q.progress) || 0));
+      const bDone = Number(q.batchDone) || 0;
+      const bTotal = Number(q.batchTotal) || q.activeCount || 1;
+      const activeItems = q.activeItems || [];
+      queueRow.innerHTML = `
+        <div class="storyboard-queue-top">
+          <span><strong>Đang chạy lần lượt:</strong> ${escapeHtml(q.message || `Đang xử lý (${q.activeCount} cảnh)...`)}</span>
+          <span class="muted">Tiến độ lô: <strong>${bDone}/${bTotal}</strong> cảnh (${pct}%)</span>
+        </div>
+        <div class="storyboard-queue-track"><div class="storyboard-queue-fill" style="width: ${pct}%"></div></div>
+        ${activeItems.length ? `<div class="queue-chips-strip">${buildQueueChipsHtml(activeItems)}</div>` : ''}`;
+      bindQueueChipCancelButtons(queueRow);
+    }
+  }
 }
 
 function renderCustomRefs() {
@@ -685,6 +779,7 @@ function syncScenesDOM() {
       }
     }
   }
+  updateBatchBarUI();
 }
 
 function renderScenes() {
@@ -804,6 +899,7 @@ function renderScenes() {
     .join('');
 
   bindSceneEvents(container);
+  updateBatchBarUI();
 }
 
 function bindSceneEvents(container) {
@@ -1051,23 +1147,29 @@ function renderMasterOutput() {
 }
 
 // ---- FIFO Queue & Background Jobs Polling ----
-async function enqueueScenes(mode, sceneIds = null) {
+async function enqueueScenes(mode, sceneIds = null, { onlyPending = false } = {}) {
   if (!state.project) return;
   try {
     const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/queue`, {
       method: 'POST',
-      body: JSON.stringify({ mode, sceneIds }),
+      body: JSON.stringify({ mode, sceneIds, onlyPending }),
     });
     state.queue = res.queue || state.queue;
     renderQueueBanner();
     syncScenesDOM();
 
+    if (res.allCompleted) {
+      showToast('Tất cả phân cảnh đều đã hoàn tất! Bấm "↻ Chạy lại tất cả" nếu bạn muốn render lại từ đầu.', 'ok', 4200);
+      return;
+    }
+
     const modeLabel =
       mode === 'one_shot' ? 'Render 1 thể (Ảnh → Video)' : mode === 'keyframes' ? 'Tạo ảnh khung hình' : 'Tạo video ngắn';
+    const skipNote = res.skippedCompletedCount > 0 ? ` (đã bỏ qua ${res.skippedCompletedCount} cảnh đã xong)` : '';
     if (res.added?.length === 1) {
-      showToast(`Đã đưa Cảnh ${res.added[0].sceneOrder} (${modeLabel}) vào hàng chờ!`, 'ok', 3200);
+      showToast(`Đã đưa Cảnh ${res.added[0].sceneOrder} (${modeLabel}) vào hàng chờ${skipNote}!`, 'ok', 3600);
     } else if (res.added?.length > 1) {
-      showToast(`Đã đưa ${res.added.length} phân cảnh (${modeLabel}) vào hàng chờ!`, 'ok', 3800);
+      showToast(`Đã đưa ${res.added.length} phân cảnh (${modeLabel}) vào hàng chờ chạy lần lượt${skipNote}!`, 'ok', 4400);
     } else if (res.skipped?.length > 0) {
       showToast('Phân cảnh này đang nằm trong hàng chờ / đang xử lý rồi.', 'info', 3000);
     }
@@ -1085,12 +1187,14 @@ function renderQueueBanner() {
   // Prefer displaying Assemble job message if active alongside or alone
   if (state.activeJobId && !q.running) {
     chipsEl.hidden = true;
+    updateBatchBarUI();
     return;
   }
 
   if (!q.running && !state.activeJobId) {
     banner.hidden = true;
     chipsEl.hidden = true;
+    updateBatchBarUI();
     return;
   }
 
@@ -1105,36 +1209,13 @@ function renderQueueBanner() {
   const activeItems = q.activeItems || [];
   if (activeItems.length > 0) {
     chipsEl.hidden = false;
-    chipsEl.innerHTML = activeItems
-      .map((item) => {
-        const cls =
-          item.status === 'submitting' ? 'is-submitting' : item.status === 'rendering_video' ? 'is-rendering' : 'is-queued';
-        const icon =
-          item.status === 'submitting' ? '🚀' : item.status === 'rendering_video' ? '🎬' : `⏳#${item.queuePosition || ''}`;
-        const label = item.mode === 'one_shot' ? '1 thể' : item.mode === 'keyframes' ? 'Ảnh' : 'Video';
-        return `
-          <span class="queue-chip ${cls}" title="${escapeHtml(item.message || '')}">
-            <span>${icon} Cảnh ${item.sceneOrder} (${label})</span>
-            <button type="button" class="queue-chip-cancel" data-cancel-queue-item="${escapeHtml(item.id)}" aria-label="Hủy Cảnh ${item.sceneOrder}">✕</button>
-          </span>`;
-      })
-      .join('');
-    chipsEl.querySelectorAll('[data-cancel-queue-item]').forEach((btn) => {
-      btn.onclick = async () => {
-        try {
-          const res = await api(`/api/queue/${encodeURIComponent(btn.dataset.cancelQueueItem)}/cancel`, { method: 'POST' });
-          state.queue = res.queue || state.queue;
-          renderQueueBanner();
-          syncScenesDOM();
-        } catch (err) {
-          showToast(err.message, 'error');
-        }
-      };
-    });
+    chipsEl.innerHTML = buildQueueChipsHtml(activeItems);
+    bindQueueChipCancelButtons(chipsEl);
   } else {
     chipsEl.hidden = true;
     chipsEl.innerHTML = '';
   }
+  updateBatchBarUI();
 }
 
 function scheduleQueuePoll(delayMs = 1800) {
@@ -1539,9 +1620,83 @@ async function init() {
     updateTabCounters();
   };
 
-  $('btnRenderAllOneShot').onclick = () => enqueueScenes('one_shot', null);
-  $('btnGenAllKeyframes').onclick = () => enqueueScenes('keyframes', null);
-  $('btnGenAllVideos').onclick = () => enqueueScenes('videos', null);
+  $('btnPlanAndRenderAll').onclick = async () => {
+    if (!state.project) return;
+    try {
+      const settings = collectSettingsFromUI();
+      const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/plan-script`, {
+        method: 'POST',
+        body: JSON.stringify({ scriptText: $('scriptTextarea').value, settings }),
+      });
+      state.project = res.project;
+      renderScenes();
+      renderGalleryAndTimeline();
+      updateTabCounters();
+      switchTab('storyboard');
+      await enqueueScenes('one_shot', null, { onlyPending: false });
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  };
+
+  $('btnRenderAllOneShot').onclick = () => {
+    const scenes = state.project?.scenes || [];
+    const total = scenes.length;
+    if (total === 0) return;
+    const pendingCount = scenes.filter((s) => !(s.videos?.length > 0)).length;
+    if (pendingCount === 0) {
+      if (!confirm(`Tất cả ${total} cảnh đã có video. Bạn có muốn chạy Render 1 thể lại từ đầu cho toàn bộ ${total} cảnh không?`)) {
+        return;
+      }
+      enqueueScenes('one_shot', null, { onlyPending: false });
+    } else {
+      enqueueScenes('one_shot', null, { onlyPending: true });
+    }
+  };
+
+  $('btnRerunAllOneShot').onclick = () => {
+    const total = (state.project?.scenes || []).length;
+    if (total === 0) return;
+    if (!confirm(`Bạn có muốn chạy Render 1 thể lại từ đầu cho toàn bộ ${total} cảnh không?`)) return;
+    enqueueScenes('one_shot', null, { onlyPending: false });
+  };
+
+  $('btnGenAllKeyframes').onclick = () => {
+    const scenes = state.project?.scenes || [];
+    const total = scenes.length;
+    if (total === 0) return;
+    const missing = scenes.filter((s) => !(s.keyframeImages?.length > 0)).length;
+    if (missing === 0) {
+      if (!confirm(`Tất cả ${total} cảnh đã có ảnh khung hình. Bạn có muốn tạo lại ảnh cho toàn bộ ${total} cảnh không?`)) return;
+      enqueueScenes('keyframes', null, { onlyPending: false });
+    } else {
+      enqueueScenes('keyframes', null, { onlyPending: true });
+    }
+  };
+
+  $('btnGenAllVideos').onclick = () => {
+    const scenes = state.project?.scenes || [];
+    const total = scenes.length;
+    if (total === 0) return;
+    const missing = scenes.filter((s) => !(s.videos?.length > 0)).length;
+    if (missing === 0) {
+      if (!confirm(`Tất cả ${total} cảnh đã có video ngắn. Bạn có muốn tạo lại video cho toàn bộ ${total} cảnh không?`)) return;
+      enqueueScenes('videos', null, { onlyPending: false });
+    } else {
+      enqueueScenes('videos', null, { onlyPending: true });
+    }
+  };
+
+  $('btnStopBatchInline').onclick = async () => {
+    const res = await api('/api/queue/cancel-all', { method: 'POST' }).catch(() => null);
+    if (res?.queue) {
+      state.queue = res.queue;
+      renderQueueBanner();
+      syncScenesDOM();
+    }
+    showToast('Đã dừng toàn bộ hàng chờ.', 'info');
+  };
+
   $('btnGoToAssemble').onclick = () => switchTab('assemble');
 
   $('btnAutoPickFirst').onclick = async () => {

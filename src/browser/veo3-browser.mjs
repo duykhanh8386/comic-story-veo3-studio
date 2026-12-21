@@ -246,7 +246,47 @@ function pickPortForAccount(accountId) {
   return 9420 + idx;
 }
 
-async function launchOrConnect(accountId, { visible = true } = {}) {
+async function setBrowserWindowVisibility(browser, page, visible) {
+  if (!browser || !browser.connected) return false;
+  let targetPage = page && !page.isClosed() ? page : null;
+  if (!targetPage) {
+    const pages = await browser.pages().catch(() => []);
+    targetPage = pages.find((p) => !p.isClosed() && isFlowDomain(p.url())) || pages.find((p) => !p.isClosed()) || null;
+  }
+  if (!targetPage) return false;
+
+  const cdp = await targetPage.createCDPSession().catch(() => null);
+  if (!cdp) return false;
+  try {
+    const { windowId, bounds } = await cdp.send('Browser.getWindowForTarget');
+    if (bounds?.windowState === 'minimized') {
+      // Un-minimize first so Chromium keeps rendering frames (IntersectionObserver / rAF / layout)
+      await cdp.send('Browser.setWindowBounds', {
+        windowId,
+        bounds: { windowState: 'normal' },
+      });
+    }
+    if (visible) {
+      await cdp.send('Browser.setWindowBounds', {
+        windowId,
+        bounds: { windowState: 'normal', left: 100, top: 80, width: 1380, height: 900 },
+      });
+      await targetPage.bringToFront().catch(() => {});
+    } else {
+      await cdp.send('Browser.setWindowBounds', {
+        windowId,
+        bounds: { windowState: 'normal', left: -4200, top: 40, width: 1440, height: 960 },
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+async function launchOrConnect(accountId, { visible = false } = {}) {
   const account = getVeo3Account(accountId);
   if (!account) throw new Error('Không tìm thấy tài khoản Veo 3.');
 
@@ -261,6 +301,7 @@ async function launchOrConnect(accountId, { visible = true } = {}) {
   cleanChromeProfileState(account.profileDir);
 
   let child = null;
+  let backgroundCapable = false;
   if (!(await probeCdpPort(port))) {
     const args = [
       `--remote-debugging-port=${port}`,
@@ -271,17 +312,21 @@ async function launchOrConnect(accountId, { visible = true } = {}) {
       '--no-default-browser-check',
       '--disable-session-crashed-bubble',
       '--disable-sync',
-      '--window-size=1440,920',
-      ...(visible ? [] : ['--window-position=120,100']),
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--window-size=1440,960',
+      ...(visible ? ['--window-position=100,80'] : ['--window-position=-4200,40']),
       FLOW_HOME_URL,
     ];
     child = spawn(chromeExe, args, { stdio: 'ignore', detached: false });
+    backgroundCapable = true;
     await waitForCdp(port, 30_000);
   }
 
   const browser = await puppeteer.connect({
     browserURL: `http://127.0.0.1:${port}`,
     defaultViewport: null,
+    protocolTimeout: 60_000,
   });
 
   session = {
@@ -291,6 +336,7 @@ async function launchOrConnect(accountId, { visible = true } = {}) {
     process: child,
     browser,
     flowPage: null,
+    backgroundCapable,
     busy: Promise.resolve(),
   };
   browser.once('disconnected', () => {
@@ -299,6 +345,9 @@ async function launchOrConnect(accountId, { visible = true } = {}) {
     }
   });
   sessions.set(accountId, session);
+  if (!visible && backgroundCapable) {
+    await setBrowserWindowVisibility(browser, null, false).catch(() => {});
+  }
   return session;
 }
 
@@ -342,13 +391,29 @@ export async function openAccountLoginWindow(accountId) {
   if (!isFlowDomain(page.url()) && !isLoginRedirectUrl(page.url())) {
     await page.goto(FLOW_HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
   }
-  await page.bringToFront().catch(() => {});
+  await setBrowserWindowVisibility(session.browser, page, true);
   updateAccountStatus(accountId, 'checking');
   return session;
 }
 
-export async function checkAccountLoginStatus(accountId) {
+export async function showAccountBrowser(accountId) {
   const session = await launchOrConnect(accountId, { visible: true });
+  const page = await getOrReuseFlowPage(session);
+  await setBrowserWindowVisibility(session.browser, page, true);
+  return { ok: true };
+}
+
+export async function hideAccountBrowser(accountId) {
+  const session = sessions.get(accountId);
+  if (!session?.browser?.connected) {
+    return { ok: true };
+  }
+  await setBrowserWindowVisibility(session.browser, session.flowPage, false);
+  return { ok: true };
+}
+
+export async function checkAccountLoginStatus(accountId) {
+  const session = await launchOrConnect(accountId, { visible: false });
   const pages = await session.browser.pages();
   const page =
     pages.find((p) => !p.isClosed() && isFlowDomain(p.url())) ||
@@ -407,7 +472,10 @@ export async function acquireVeo3Worker(accountId, { signal } = {}) {
   const chosen = accountId ? getVeo3Account(accountId) : getActiveVeo3Account();
   if (!chosen) throw new Error('Chưa có tài khoản Veo 3. Hãy thêm tài khoản trước.');
 
-  const session = await launchOrConnect(chosen.id, { visible: true });
+  const session = await launchOrConnect(chosen.id, { visible: false });
+  if (session.backgroundCapable) {
+    await setBrowserWindowVisibility(session.browser, session.flowPage, false).catch(() => {});
+  }
   const prev = session.busy;
   let releaseLock;
   session.busy = new Promise((res) => {

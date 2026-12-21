@@ -1229,6 +1229,8 @@ async function refreshAccounts() {
           ${!a.active ? `<button class="btn btn-ghost btn-sm" data-acc-act="activate" data-acc-id="${a.id}">Chọn</button>` : ''}
           <button class="btn btn-secondary btn-sm" data-acc-act="open-login" data-acc-id="${a.id}">Mở Chrome Đăng Nhập</button>
           <button class="btn btn-secondary btn-sm" data-acc-act="check-login" data-acc-id="${a.id}">Kiểm tra</button>
+          <button class="btn btn-ghost btn-sm" data-acc-act="show-browser" data-acc-id="${a.id}" title="Hiện cửa sổ Chrome đang chạy ngầm">👁 Hiện</button>
+          <button class="btn btn-ghost btn-sm" data-acc-act="hide-browser" data-acc-id="${a.id}" title="Thu nhỏ Chrome chạy ngầm">Chạy ẩn</button>
           <button class="btn btn-ghost btn-sm" data-acc-act="close-browser" data-acc-id="${a.id}">Đóng</button>
         </div>
       </div>`,

@@ -33,7 +33,8 @@ const FLOW_PROMPT_BOX = 'flow-prompt-box';
 const FLOW_SETTINGS = 'flow-prompt-box-settings';
 const FLOW_EDITOR = 'flow-base-prompt-box flow-rich-text-editor .ProseMirror[contenteditable="true"]';
 const FLOW_SUBMIT_BTN = 'flow-base-prompt-box flow-generate-icon-button button[type="submit"]';
-const FLOW_MODEL_MENU_ITEMS = '[role="menu"].flow-model-picker-panel button[role="menuitem"]';
+const FLOW_MODEL_MENU_ITEMS = '[role="menu"].flow-model-picker-panel button[role="menuitem"], .cdk-overlay-pane [role="menu"] button[role="menuitem"], .cdk-overlay-pane [role="menu"] [role="menuitemradio"], .cdk-overlay-pane [role="listbox"] [role="option"]';
+const FLOW_OVERLAY_MENU_ITEMS = '.cdk-overlay-pane [role="menu"] button[role="menuitem"], .cdk-overlay-pane [role="menu"] [role="menuitemradio"], .cdk-overlay-pane [role="listbox"] [role="option"]';
 const VIDEO_SUBMIT_RPCS = ['eb1hJf', 'nprQif', 'MZZa6b', 'YhhmEf'];
 
 function normalizeLabel(text) {
@@ -55,6 +56,25 @@ function abortError() {
 
 function checkAbort(signal) {
   if (signal?.aborted) throw abortError();
+}
+
+async function domClick(handle) {
+  await handle.evaluate((el) => {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    el.click();
+  });
+}
+
+async function waitForVisibleSelector(page, selector, timeoutMs = 15_000) {
+  await page.waitForFunction(
+    (sel) => {
+      const el = document.querySelector(sel);
+      return Boolean(el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0));
+    },
+    { timeout: timeoutMs, polling: 120 },
+    selector,
+  );
+  return page.$(selector);
 }
 
 async function waitMs(ms, signal) {
@@ -108,7 +128,7 @@ export async function ensureFlowTabAndProject(browserOrSession, existingFlowProj
     checkAbort(signal);
   } else if (!editorAlreadyReady) {
     // Wait briefly for SPA hydration before deciding whether to reload
-    await page.waitForSelector(FLOW_EDITOR, { visible: true, timeout: 10_000 }).catch(() => null);
+    await waitForVisibleSelector(page, FLOW_EDITOR, 10_000).catch(() => null);
   }
 
   if (isLoginRedirectUrl(page.url())) {
@@ -118,7 +138,7 @@ export async function ensureFlowTabAndProject(browserOrSession, existingFlowProj
     );
   }
 
-  await page.waitForSelector(FLOW_EDITOR, { visible: true, timeout: 35_000 });
+  await waitForVisibleSelector(page, FLOW_EDITOR, 35_000);
   return { page, flowProjectId };
 }
 
@@ -156,34 +176,52 @@ async function isToggleRadioVisible(page) {
   return el.evaluate((node) => Boolean(node.getClientRects().length));
 }
 
+async function isSettingsOpen(page) {
+  return page
+    .evaluate((sel) => {
+      const el = document.querySelector(sel);
+      return Boolean(el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0));
+    }, `${FLOW_SETTINGS} flow-toggles button[role="radio"]`)
+    .catch(() => false);
+}
+
 async function openSettingsPopover(page) {
-  if (await isToggleRadioVisible(page)) return;
-  const trigger = await page.$('flow-base-prompt-box button.settings-trigger-button');
-  if (!trigger) throw new Error('Không tìm thấy nút cài đặt (settings) trên Google Flow.');
-  await trigger.click();
-  await page.waitForSelector(`${FLOW_SETTINGS} flow-toggles button[role="radio"]`, {
-    visible: true,
-    timeout: 10_000,
-  });
+  if (await isSettingsOpen(page)) return;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const trigger = await page.$('flow-base-prompt-box button.settings-trigger-button');
+    if (!trigger) throw new Error('Không tìm thấy nút cài đặt (settings) trên Google Flow.');
+    await domClick(trigger);
+    await waitMs(300);
+    if (await isSettingsOpen(page)) return;
+    try {
+      await waitForVisibleSelector(page, `${FLOW_SETTINGS} flow-toggles button[role="radio"]`, attempt === 1 ? 2500 : 6000);
+      return;
+    } catch (err) {
+      if (attempt === 3) throw err;
+      await page.keyboard.press('Escape').catch(() => {});
+      await waitMs(400);
+    }
+  }
 }
 
 async function closeSettingsPopover(page) {
-  if (!(await isToggleRadioVisible(page))) return;
-  await page.keyboard.press('Escape');
-  try {
-    await page.waitForFunction(
-      (sel) => {
-        const el = document.querySelector(sel);
-        return !el || !el.getClientRects().length;
-      },
-      { timeout: 1500 },
-      `${FLOW_SETTINGS} flow-toggles button[role="radio"]`,
-    );
-  } catch {
-    const trigger = await page.$('flow-base-prompt-box button.settings-trigger-button');
-    if (trigger) await trigger.click();
+  if (!(await isSettingsOpen(page))) return;
+  const trigger = await page.$('flow-base-prompt-box button.settings-trigger-button');
+  if (trigger) {
+    await domClick(trigger);
     await waitMs(250);
   }
+  if (await isSettingsOpen(page)) {
+    await page.keyboard.press('Escape').catch(() => {});
+    await page
+      .waitForFunction(
+        (sel) => !document.querySelector(sel),
+        { timeout: 2000, polling: 120 },
+        FLOW_SETTINGS,
+      )
+      .catch(() => {});
+  }
+  await waitMs(200);
 }
 
 async function readToggleOptions(toggleEl) {
@@ -222,9 +260,128 @@ async function selectFlowToggle(page, groupLabels, optionLabels, { optional = fa
   if (matchedOption?.checked) return true;
 
   const radios = await matchedGroup.$$('button[role="radio"]');
-  await radios[matchedIndex].click();
-  await waitMs(200);
+  await domClick(radios[matchedIndex]);
+  await waitMs(220);
   return true;
+}
+
+async function selectFromMenuButton(page, triggerBtn, optionLabels, { partialMatch = false } = {}) {
+  await domClick(triggerBtn);
+  await waitForVisibleSelector(page, FLOW_OVERLAY_MENU_ITEMS, 8_000);
+  const items = await page.$$(FLOW_OVERLAY_MENU_ITEMS);
+  let targetItem = null;
+  for (const item of items) {
+    const raw = await item.evaluate((el) => el.querySelector('.label, .aspect-ratio-menu-item-label')?.textContent || el.textContent || '');
+    const norm = normalizeLabel(raw);
+    const hit = optionLabels.some((cand) => {
+      const nc = normalizeLabel(cand);
+      return partialMatch ? norm.includes(nc) : norm === nc || norm.includes(nc);
+    });
+    if (hit) {
+      targetItem = item;
+      break;
+    }
+  }
+  if (!targetItem) {
+    await page.keyboard.press('Escape').catch(() => {});
+    await waitMs(150);
+    return false;
+  }
+  await domClick(targetItem);
+  await waitMs(260);
+  return true;
+}
+
+async function selectFlowAspectRatio(page, desiredRatio = '16:9') {
+  await openSettingsPopover(page);
+  const ratio = String(desiredRatio || '16:9').trim();
+
+  // New Google Flow UI uses <flow-aspect-ratio-menu> dropdown button instead of radio toggles
+  const ratioTrigger = await page.$(`${FLOW_SETTINGS} button.aspect-ratio-menu-trigger, ${FLOW_SETTINGS} flow-aspect-ratio-menu button`);
+  if (ratioTrigger) {
+    const isVisible = await ratioTrigger.evaluate((el) => Boolean(el.getClientRects().length)).catch(() => false);
+    if (isVisible) {
+      const currentMeta = await ratioTrigger.evaluate(
+        (el) => `${el.querySelector('.aspect-ratio-menu-trigger-label')?.textContent || ''} ${el.textContent || ''} ${el.getAttribute('aria-label') || ''}`,
+      );
+      if (currentMeta.includes(ratio)) return true;
+      const picked = await selectFromMenuButton(page, ratioTrigger, [ratio], { partialMatch: true });
+      if (!picked) {
+        throw new Error(`Không tìm thấy tỷ lệ khung hình "${ratio}" trong menu Google Flow.`);
+      }
+      await openSettingsPopover(page).catch(() => {});
+      return true;
+    }
+  }
+
+  return selectFlowToggle(page, ['Aspect ratio', 'Tỉ lệ khung hình', 'Tỷ lệ khung hình'], [ratio]);
+}
+
+async function selectFlowToggleOrMenu(page, groupLabels, optionLabels, { optional = false } = {}) {
+  const toggled = await selectFlowToggle(page, groupLabels, optionLabels, { optional: true });
+  if (toggled) return true;
+
+  await openSettingsPopover(page);
+  const menuTriggers = await page.$$(`${FLOW_SETTINGS} button[aria-haspopup="menu"]`);
+  for (const trigger of menuTriggers) {
+    const info = await trigger
+      .evaluate((el) => ({
+        visible: Boolean(el.getClientRects().length),
+        isRatio: el.classList.contains('aspect-ratio-menu-trigger'),
+        isModel:
+          Boolean(el.querySelector('.model-select-trigger-content')) ||
+          /select model|chọn nhóm mô hình|mô hình/i.test(el.getAttribute('aria-label') || ''),
+        text: `${el.getAttribute('aria-label') || ''} ${el.textContent || ''}`,
+      }))
+      .catch(() => ({ visible: false, isRatio: true, isModel: true, text: '' }));
+    if (!info.visible || info.isRatio || info.isModel) continue;
+
+    // Already set to desired option
+    if (optionLabels.some((cand) => normalizeLabel(info.text).includes(normalizeLabel(cand)))) {
+      return true;
+    }
+
+    const picked = await selectFromMenuButton(page, trigger, optionLabels, { partialMatch: true }).catch(() => false);
+    if (picked) {
+      await openSettingsPopover(page).catch(() => {});
+      return true;
+    }
+  }
+
+  if (optional) return false;
+  throw new Error(`Không tìm thấy lựa chọn "${optionLabels[0]}" trên giao diện Google Flow.`);
+}
+
+async function findModelPickerButton(page) {
+  const directSelectors = [
+    `${FLOW_SETTINGS} button:has(.model-select-trigger-content)`,
+    `${FLOW_SETTINGS} button[aria-label="Select model family"]`,
+    `${FLOW_SETTINGS} button[aria-label="Chọn nhóm mô hình"]`,
+  ];
+  for (const sel of directSelectors) {
+    try {
+      const btn = await page.$(sel);
+      if (btn && (await btn.evaluate((el) => Boolean(el.getClientRects().length)))) return btn;
+    } catch {
+      // ignore unsupported selector engine edge case
+    }
+  }
+
+  const handle = await page
+    .evaluateHandle((settingsSel) => {
+      const root = document.querySelector(settingsSel);
+      if (!root) return null;
+      const btns = Array.from(root.querySelectorAll('button[aria-haspopup="menu"]'));
+      return (
+        btns.find((b) => b.querySelector('.model-select-trigger-content') && b.getClientRects().length) ||
+        btns.find((b) => /model|mô hình/i.test(b.getAttribute('aria-label') || '') && b.getClientRects().length) ||
+        btns.find((b) => !b.classList.contains('aspect-ratio-menu-trigger') && /nano|banana|veo/i.test(b.textContent || '') && b.getClientRects().length) ||
+        btns.find((b) => !b.classList.contains('aspect-ratio-menu-trigger') && b.getClientRects().length) ||
+        null
+      );
+    }, FLOW_SETTINGS)
+    .catch(() => null);
+  return handle?.asElement?.() || null;
 }
 
 const IMAGE_MODEL_PRIORITY = [
@@ -265,20 +422,16 @@ async function selectFlowImageModel(page, modelName) {
     .catch(() => '');
   if (matchImageModelLabel(triggerSummary) === desired) return desired;
 
-  const pickerBtn =
-    (await page.$(`${FLOW_SETTINGS} button[aria-label="Select model family"]`)) ??
-    (await page.$(`${FLOW_SETTINGS} > button[aria-haspopup="menu"]`)) ??
-    (await page.$(`${FLOW_SETTINGS} button[aria-haspopup="menu"]`));
+  const pickerBtn = await findModelPickerButton(page);
   if (!pickerBtn) {
-    // Some accounts show the active model without a dropdown in Image mode
     return matchImageModelLabel(triggerSummary) || desired;
   }
 
   const current = await pickerBtn.evaluate((el) => el.textContent || '');
   if (matchImageModelLabel(current) === desired) return desired;
 
-  await pickerBtn.click();
-  await page.waitForSelector(FLOW_MODEL_MENU_ITEMS, { visible: true, timeout: 10_000 });
+  await domClick(pickerBtn);
+  await waitForVisibleSelector(page, FLOW_MODEL_MENU_ITEMS, 10_000);
   const items = await page.$$(FLOW_MODEL_MENU_ITEMS);
   const candidates = [];
   for (const item of items) {
@@ -299,25 +452,24 @@ async function selectFlowImageModel(page, modelName) {
     await page.keyboard.press('Escape').catch(() => {});
     throw new Error(`Không tìm thấy model ảnh "${desired}" trên Google Flow.`);
   }
-  await chosen.item.click();
+  await domClick(chosen.item);
   await waitMs(350);
+  await openSettingsPopover(page).catch(() => {});
   return chosen.matched || chosen.label;
 }
 
 async function selectFlowVideoModel(page, requestedTier = 'lite_low_priority') {
   await openSettingsPopover(page);
-  const pickerBtn =
-    (await page.$(`${FLOW_SETTINGS} button[aria-label="Select model family"]`)) ??
-    (await page.$(`${FLOW_SETTINGS} > button[aria-haspopup="menu"]`));
+  const pickerBtn = await findModelPickerButton(page);
   if (!pickerBtn) throw new Error('Không tìm thấy menu chọn model video trên Google Flow.');
 
   const current = await pickerBtn.evaluate((el) => el.textContent || '');
   if (matchVideoModelTier(current, requestedTier)) {
-    return { selectedLabel: current.trim(), fallbackUsed: false };
+    return { selectedLabel: current.replace(/\s+/g, ' ').trim(), fallbackUsed: false };
   }
 
-  await pickerBtn.click();
-  await page.waitForSelector(FLOW_MODEL_MENU_ITEMS, { visible: true, timeout: 10_000 });
+  await domClick(pickerBtn);
+  await waitForVisibleSelector(page, FLOW_MODEL_MENU_ITEMS, 10_000);
   const items = await page.$$(FLOW_MODEL_MENU_ITEMS);
   const candidates = [];
   for (const item of items) {
@@ -335,8 +487,9 @@ async function selectFlowVideoModel(page, requestedTier = 'lite_low_priority') {
     await page.keyboard.press('Escape').catch(() => {});
     throw new Error(`Không tìm thấy model video "${requestedTier}" (có sẵn: ${candidates.map((c) => c.label).join(', ')}).`);
   }
-  await chosen.item.click();
+  await domClick(chosen.item);
   await waitMs(350);
+  await openSettingsPopover(page).catch(() => {});
   return { selectedLabel: chosen.label, fallbackUsed };
 }
 
@@ -379,13 +532,13 @@ export async function resetFlowComposer(page, flowProjectId, signal) {
       waitUntil: 'domcontentloaded',
       timeout: 30_000,
     });
-    editor = await page.waitForSelector(FLOW_EDITOR, { visible: true, timeout: 30_000 });
+    editor = await waitForVisibleSelector(page, FLOW_EDITOR, 30_000);
   }
 
   if (editor) {
     const existing = await editor.evaluate((el) => el.textContent?.trim() || '').catch(() => '');
     if (existing) {
-      await editor.click();
+      await editor.evaluate((el) => el.focus());
       await page.keyboard.down('Control');
       await page.keyboard.press('KeyA');
       await page.keyboard.up('Control');
@@ -427,8 +580,8 @@ export async function resetFlowComposer(page, flowProjectId, signal) {
 
 async function typePromptIntoEditor(page, promptText, signal) {
   checkAbort(signal);
-  const editor = await page.waitForSelector(FLOW_EDITOR, { visible: true, timeout: 15_000 });
-  await editor.click();
+  const editor = await waitForVisibleSelector(page, FLOW_EDITOR, 15_000);
+  await editor.evaluate((el) => el.focus());
   await page.keyboard.down('Control');
   await page.keyboard.press('KeyA');
   await page.keyboard.up('Control');
@@ -440,8 +593,11 @@ async function typePromptIntoEditor(page, promptText, signal) {
   await waitMs(200, signal);
   const actual = await editor.evaluate((el) => el.textContent?.trim() || '');
   if (!actual || actual.length < Math.min(10, clean.length)) {
-    await editor.click();
-    await page.keyboard.type(clean);
+    await editor.evaluate((el, txt) => {
+      el.focus();
+      document.execCommand('selectAll', false);
+      document.execCommand('insertText', false, txt);
+    }, clean);
     await waitMs(200, signal);
   }
 }
@@ -568,7 +724,7 @@ export async function attachImagesToFlowComposer(page, flowProjectId, filePaths,
       flowProjectId,
       validPaths.length,
       async () => {
-        const boxHandle = await page.waitForSelector(FLOW_PROMPT_BOX, { visible: true, timeout: 20_000, signal });
+        const boxHandle = await waitForVisibleSelector(page, FLOW_PROMPT_BOX, 20_000);
         const box = await boxHandle.boundingBox();
         if (!box) throw new Error('Không tìm thấy vùng thả ảnh Google Flow.');
         const x = Math.round(box.x + box.width / 2);
@@ -577,7 +733,7 @@ export async function attachImagesToFlowComposer(page, flowProjectId, filePaths,
         const data = { items: [], files: validPaths, dragOperationsMask: 1 };
         try {
           await cdp.send('Input.dispatchDragEvent', { type: 'dragEnter', x, y, data });
-          await page.waitForSelector('flow-prompt-box-drop-zone', { timeout: 4000, signal }).catch(() => {});
+          await page.waitForFunction(() => Boolean(document.querySelector('flow-prompt-box-drop-zone')), { timeout: 4000, polling: 120 }).catch(() => {});
           await cdp.send('Input.dispatchDragEvent', { type: 'dragOver', x, y, data });
           await cdp.send('Input.dispatchDragEvent', { type: 'drop', x, y, data });
           await dismissUploadConsentIfPresent(page);
@@ -602,7 +758,7 @@ export async function attachImagesToFlowComposer(page, flowProjectId, filePaths,
       (await page.$(`${FLOW_PROMPT_BOX} button[aria-label*="frame" i], ${FLOW_PROMPT_BOX} button[aria-label*="khung" i], ${FLOW_PROMPT_BOX} button[aria-label*="thành phần" i], ${FLOW_PROMPT_BOX} button[aria-label*="ingredient" i], ${FLOW_PROMPT_BOX} button[aria-label*="add" i], ${FLOW_PROMPT_BOX} button[aria-label*="upload" i]`));
 
     if (pickerTrigger) {
-      await pickerTrigger.click();
+      await domClick(pickerTrigger);
       await waitMs(450, signal);
       await dismissUploadConsentIfPresent(page);
 
@@ -719,29 +875,54 @@ export async function attachImagesToFlowComposer(page, flowProjectId, filePaths,
 }
 
 export async function configureFlowSettings(page, opts) {
-  await page.waitForSelector(FLOW_EDITOR, { visible: true, timeout: 30_000 });
+  await waitForVisibleSelector(page, FLOW_EDITOR, 30_000);
 
   if (opts.kind === 'image') {
     await selectFlowToggle(page, ['Mode', 'Chế độ'], ['Image', 'Hình ảnh']);
-    await selectFlowToggle(page, ['Aspect ratio', 'Tỉ lệ khung hình', 'Tỷ lệ khung hình'], [opts.aspectRatio || '16:9']);
-    const imageModel = await selectFlowImageModel(page, opts.imageModel || 'Nano Banana Pro');
-    await selectFlowToggle(page, ['Output count', 'Số lượng ảnh'], [`x${opts.outputCount || 2}`]);
+    await selectFlowAspectRatio(page, opts.aspectRatio || '16:9');
+    const imageModel = await selectFlowImageModel(page, opts.imageModel || 'Nano Banana 3');
+    await selectFlowToggleOrMenu(
+      page,
+      ['Output count', 'Số lượng kết quả đầu ra', 'Số lượng ảnh', 'Số lượng'],
+      [`x${opts.outputCount || 2}`],
+      { optional: true },
+    );
     await closeSettingsPopover(page);
     return { imageModel };
   }
 
   await selectFlowToggle(page, ['Mode', 'Chế độ'], ['Video']);
   if (opts.videoSubMode === 'ingredients') {
-    await selectFlowToggle(page, ['Sub-mode', 'Mode', 'Chế độ'], ['Ingredients', 'Thành phần', 'Ingredients to video'], { optional: true });
+    await selectFlowToggleOrMenu(
+      page,
+      ['Sub-mode', 'Mode', 'Chế độ'],
+      ['Ingredients', 'Thành phần', 'Ingredients to video'],
+      { optional: true },
+    );
   } else {
-    await selectFlowToggle(page, ['Sub-mode', 'Mode', 'Chế độ'], ['Frames', 'Khung hình', 'Frames to video'], { optional: true });
+    await selectFlowToggleOrMenu(
+      page,
+      ['Sub-mode', 'Mode', 'Chế độ'],
+      ['Frames', 'Khung hình', 'Frames to video'],
+      { optional: true },
+    );
   }
-  await selectFlowToggle(page, ['Aspect ratio', 'Tỉ lệ khung hình', 'Tỷ lệ khung hình'], [opts.aspectRatio || '16:9']);
+  await selectFlowAspectRatio(page, opts.aspectRatio || '16:9');
   const modelResult = await selectFlowVideoModel(page, opts.videoModelTier || 'lite_low_priority');
   const dur = [4, 6, 8].includes(Number(opts.durationSec)) ? Number(opts.durationSec) : 8;
-  await selectFlowToggle(page, ['Duration', 'Thời lượng'], [`${dur} giây`, `${dur}s`, `${dur} sec`, `${dur} seconds`], { optional: true });
+  await selectFlowToggleOrMenu(
+    page,
+    ['Duration', 'Thời lượng'],
+    [`${dur} giây`, `${dur}s`, `${dur} sec`, `${dur} seconds`],
+    { optional: true },
+  );
   const count = Math.min(4, Math.max(1, Number(opts.outputCount) || 4));
-  await selectFlowToggle(page, ['Output count', 'Số lượng'], [`x${count}`], { optional: true });
+  await selectFlowToggleOrMenu(
+    page,
+    ['Output count', 'Số lượng kết quả đầu ra', 'Số lượng'],
+    [`x${count}`],
+    { optional: true },
+  );
   await closeSettingsPopover(page);
   return {
     selectedVideoModelLabel: modelResult.selectedLabel,
@@ -898,9 +1079,9 @@ export async function generateKeyframesForScene({
     }
     onProgress?.({ step: 'typing', message: `Cảnh ${scene.order}: Đang nhập prompt ảnh khung hình...` });
     await typePromptIntoEditor(page, scene.imagePrompt, signal);
-    const submitBtn = await page.waitForSelector(`${FLOW_SUBMIT_BTN}:not([disabled])`, { visible: true, timeout: 15_000 });
+    const submitBtn = await waitForVisibleSelector(page, `${FLOW_SUBMIT_BTN}:not([disabled])`, 15_000);
     onProgress?.({ step: 'generating', message: `Cảnh ${scene.order}: Đang chờ Google Flow tạo ảnh...` });
-    return waitForFlowRpcResponse(page, flowProjectId, ['ogiZ0b'], () => submitBtn.click(), signal, 240_000);
+    return waitForFlowRpcResponse(page, flowProjectId, ['ogiZ0b'], () => domClick(submitBtn), signal, 240_000);
   };
 
   let rpcRes;
@@ -1035,12 +1216,12 @@ export async function submitVideoForScene({
 
   onProgress?.({ step: 'typing', message: `Cảnh ${scene.order}: Đang tự động nhập prompt video ngắn Veo 3...` });
   await typePromptIntoEditor(page, scene.videoPrompt, signal);
-  const submitBtn = await page.waitForSelector(`${FLOW_SUBMIT_BTN}:not([disabled])`, { visible: true, timeout: 15_000 });
+  const submitBtn = await waitForVisibleSelector(page, `${FLOW_SUBMIT_BTN}:not([disabled])`, 15_000);
   onProgress?.({ step: 'submitting', message: `Cảnh ${scene.order}: Đang gửi lệnh tạo ${outputCount} video (${cfg.selectedVideoModelLabel})...` });
 
   let rpcRes;
   try {
-    rpcRes = await waitForFlowRpcResponse(page, flowProjectId, VIDEO_SUBMIT_RPCS, () => submitBtn.click(), signal, 180_000);
+    rpcRes = await waitForFlowRpcResponse(page, flowProjectId, VIDEO_SUBMIT_RPCS, () => domClick(submitBtn), signal, 180_000);
   } catch (err) {
     if (err instanceof FlowRpcError) {
       throw Object.assign(

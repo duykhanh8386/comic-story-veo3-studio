@@ -14,8 +14,10 @@ import {
   closeAccountBrowser,
   closeAllBrowsers,
   getVeo3Account,
+  hideAccountBrowser,
   listVeo3Accounts,
   openAccountLoginWindow,
+  showAccountBrowser,
 } from './browser/veo3-browser.mjs';
 import { checkMediaBinaries, probeMedia } from './studio/media-tools.mjs';
 import {
@@ -267,6 +269,22 @@ function buildApp() {
     try {
       await closeAccountBrowser(req.params.id);
       res.json({ ok: true, accounts: listVeo3Accounts() });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  app.post('/api/accounts/:id/show-browser', async (req, res) => {
+    try {
+      await showAccountBrowser(req.params.id);
+      res.json({ ok: true, message: 'Đã hiện cửa sổ Chrome Google Flow.', accounts: listVeo3Accounts() });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  app.post('/api/accounts/:id/hide-browser', async (req, res) => {
+    try {
+      await hideAccountBrowser(req.params.id);
+      res.json({ ok: true, message: 'Đã thu nhỏ Chrome chạy ngầm.', accounts: listVeo3Accounts() });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }

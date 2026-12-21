@@ -28,17 +28,55 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path 'bin' | Out-Null
-          $ffCmd = Get-Command ffmpeg -ErrorAction SilentlyContinue
-          $fpCmd = Get-Command ffprobe -ErrorAction SilentlyContinue
-          if (-not $ffCmd -or -not $fpCmd) {
-            choco install ffmpeg -y --no-progress
-            $ffCmd = Get-Command ffmpeg -ErrorAction Stop
-            $fpCmd = Get-Command ffprobe -ErrorAction Stop
+
+          function Find-RealTool([string]$name) {
+            $candidates = @()
+            foreach ($root in @('C:\ProgramData\chocolatey\lib', "$env:LOCALAPPDATA\Microsoft\WinGet\Packages")) {
+              if (Test-Path $root) {
+                $found = Get-ChildItem -Path $root -Recurse -Filter "$name.exe" -File -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Length -gt 5MB -and $_.FullName -notmatch '\\chocolatey\\bin\\' } |
+                  Sort-Object Length -Descending
+                $candidates += $found
+              }
+            }
+            $cmd = Get-Command $name -All -ErrorAction SilentlyContinue
+            foreach ($c in $cmd) {
+              if ($c.Source -and (Test-Path $c.Source) -and $c.Source -notmatch '\\chocolatey\\bin\\') {
+                $item = Get-Item $c.Source
+                if ($item.Length -gt 5MB) { $candidates += $item }
+              }
+            }
+            return ($candidates | Select-Object -First 1)
           }
-          Copy-Item -Force $ffCmd.Source 'bin\ffmpeg.exe'
-          Copy-Item -Force $fpCmd.Source 'bin\ffprobe.exe'
-          $ffDir = Split-Path $ffCmd.Source -Parent
+
+          $ffItem = Find-RealTool 'ffmpeg'
+          $fpItem = Find-RealTool 'ffprobe'
+          if (-not $ffItem -or -not $fpItem) {
+            choco install ffmpeg -y --no-progress
+            $ffItem = Find-RealTool 'ffmpeg'
+            $fpItem = Find-RealTool 'ffprobe'
+          }
+          if (-not $ffItem -or -not $fpItem) {
+            throw "Failed to locate standalone real ffmpeg.exe/ffprobe.exe (> 5MB)."
+          }
+
+          Write-Host "Using real FFmpeg: $($ffItem.FullName) ($([math]::Round($ffItem.Length/1MB,1)) MB)"
+          Write-Host "Using real FFprobe: $($fpItem.FullName) ($([math]::Round($fpItem.Length/1MB,1)) MB)"
+          Copy-Item -Force $ffItem.FullName 'bin\ffmpeg.exe'
+          Copy-Item -Force $fpItem.FullName 'bin\ffprobe.exe'
+          $ffDir = Split-Path $ffItem.FullName -Parent
           Get-ChildItem $ffDir -Filter '*.dll' -ErrorAction SilentlyContinue | Copy-Item -Destination 'bin\' -Force
+
+          # Mandatory standalone verification so a Chocolatey shim can never be bundled again
+          $binFf = (Resolve-Path 'bin\ffmpeg.exe').Path
+          $binFp = (Resolve-Path 'bin\ffprobe.exe').Path
+          if ((Get-Item $binFf).Length -le 5MB -or (Get-Item $binFp).Length -le 5MB) {
+            throw "Bundled ffmpeg.exe/ffprobe.exe looks like a stub shim (<= 5MB)."
+          }
+          & $binFf -version | Select-Object -First 2
+          if ($LASTEXITCODE -ne 0) { throw "Bundled bin\ffmpeg.exe failed -version (exit $LASTEXITCODE)" }
+          & $binFp -version | Select-Object -First 2
+          if ($LASTEXITCODE -ne 0) { throw "Bundled bin\ffprobe.exe failed -version (exit $LASTEXITCODE)" }
           Get-ChildItem 'bin' | Select-Object Name, Length
 
       - name: Generate version-info.json from commit & package.json

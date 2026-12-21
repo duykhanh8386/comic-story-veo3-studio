@@ -368,16 +368,24 @@ export async function assembleStoryMasterVideo({
 
     if (burnSubtitles && srtBlocks.length > 0) {
       onProgress?.({ step: 'subtitles', progress: 93, message: 'Đang chèn phụ đề vào video lớn...' });
+      const localSrtName = 'burn_subs.srt';
+      fs.copyFileSync(srtPath, path.join(workDir, localSrtName));
+      const subFont =
+        effectiveLang === 'ko'
+          ? 'Malgun Gothic'
+          : effectiveLang === 'ja'
+            ? 'Yu Gothic UI'
+            : 'Arial';
       await runCommandBin(
         ffmpeg,
         [
           '-v', 'error', '-nostdin', '-y', '-i', rawMasterPath,
-          '-vf', `subtitles='${escapeSubtitlesPath(srtPath)}':force_style='FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=28'`,
+          '-vf', `subtitles=${localSrtName}:charenc=UTF-8:force_style='FontName=${subFont},FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=28'`,
           '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
           '-c:a', 'copy', '-movflags', '+faststart',
           masterVideoPath,
         ],
-        { signal },
+        { cwd: workDir, signal },
       );
     } else {
       fs.copyFileSync(rawMasterPath, masterVideoPath);

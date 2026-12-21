@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -8,14 +8,36 @@ const APP_ROOT = path.resolve(__dirname, '..', '..');
 
 const exeName = (tool) => (process.platform === 'win32' ? `${tool}.exe` : tool);
 
-function isUsableBinary(filePath) {
+const binaryCheckCache = new Map();
+
+export function isWorkingMediaBinary(filePath) {
   if (!filePath) return false;
+  let stat;
   try {
-    const stat = fs.statSync(filePath);
-    return stat.isFile() && stat.size > 0;
+    stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size <= 0) return false;
   } catch {
     return false;
   }
+  const cacheKey = `${filePath}|${stat.size}|${stat.mtimeMs}`;
+  if (binaryCheckCache.has(cacheKey)) {
+    return binaryCheckCache.get(cacheKey);
+  }
+  let ok = false;
+  try {
+    const res = spawnSync(filePath, ['-version'], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 6000,
+      encoding: 'utf8',
+    });
+    const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+    ok = res.status === 0 && /ff(?:mpeg|probe)\s+version/i.test(combined);
+  } catch {
+    ok = false;
+  }
+  binaryCheckCache.set(cacheKey, ok);
+  return ok;
 }
 
 function searchWingetFfmpeg(tool) {
@@ -30,10 +52,10 @@ function searchWingetFfmpeg(tool) {
       for (const sub of fs.readdirSync(pkgRoot, { withFileTypes: true })) {
         if (!sub.isDirectory()) continue;
         const candidate = path.join(pkgRoot, sub.name, 'bin', exeName(tool));
-        if (isUsableBinary(candidate)) return candidate;
+        if (isWorkingMediaBinary(candidate)) return candidate;
       }
       const directBin = path.join(pkgRoot, 'bin', exeName(tool));
-      if (isUsableBinary(directBin)) return directBin;
+      if (isWorkingMediaBinary(directBin)) return directBin;
     }
   } catch {
     // ignore scan errors
@@ -45,36 +67,43 @@ function findOnPath(tool) {
   const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
     const candidate = path.join(dir, exeName(tool));
-    if (isUsableBinary(candidate)) return candidate;
+    if (isWorkingMediaBinary(candidate)) return candidate;
   }
   return null;
 }
 
 let cachedBinaries = null;
 
+const COMMON_WIN_FFMPEG_DIRS = [
+  'C:\\ProgramData\\chocolatey\\lib\\ffmpeg\\tools\\ffmpeg\\bin',
+  'C:\\ProgramData\\chocolatey\\lib\\ffmpeg-full\\tools\\ffmpeg\\bin',
+  'C:\\tools\\ffmpeg\\bin',
+  'C:\\ffmpeg\\bin',
+];
+
 export function resolveMediaBinaries({ forceRefresh = false } = {}) {
-  if (!forceRefresh && cachedBinaries && isUsableBinary(cachedBinaries.ffmpeg) && isUsableBinary(cachedBinaries.ffprobe)) {
+  if (!forceRefresh && cachedBinaries && isWorkingMediaBinary(cachedBinaries.ffmpeg) && isWorkingMediaBinary(cachedBinaries.ffprobe)) {
     return cachedBinaries;
   }
 
   const resolveOne = (tool, envKey) => {
+    const candidates = [];
     const envVal = process.env[envKey]?.trim();
-    if (envVal && isUsableBinary(envVal)) return envVal;
+    if (envVal) candidates.push(envVal);
     const envBinDir = process.env.COMIC_STUDIO_BIN_DIR?.trim();
-    if (envBinDir) {
-      const extBin = path.join(envBinDir, exeName(tool));
-      if (isUsableBinary(extBin)) return extBin;
-    }
-    if (process.resourcesPath) {
-      const resBin = path.join(process.resourcesPath, 'bin', exeName(tool));
-      if (isUsableBinary(resBin)) return resBin;
-    }
-    const localBin = path.join(APP_ROOT, 'bin', exeName(tool));
-    if (isUsableBinary(localBin)) return localBin;
+    if (envBinDir) candidates.push(path.join(envBinDir, exeName(tool)));
+    if (process.resourcesPath) candidates.push(path.join(process.resourcesPath, 'bin', exeName(tool)));
+    candidates.push(path.join(APP_ROOT, 'bin', exeName(tool)));
     const bundledRoot = process.env.COMIC_STUDIO_BUNDLED_ROOT?.trim();
-    if (bundledRoot) {
-      const bundledBin = path.join(bundledRoot, 'bin', exeName(tool));
-      if (isUsableBinary(bundledBin)) return bundledBin;
+    if (bundledRoot) candidates.push(path.join(bundledRoot, 'bin', exeName(tool)));
+    if (process.platform === 'win32') {
+      for (const dir of COMMON_WIN_FFMPEG_DIRS) {
+        candidates.push(path.join(dir, exeName(tool)));
+      }
+    }
+
+    for (const candidate of candidates) {
+      if (isWorkingMediaBinary(candidate)) return candidate;
     }
     const winget = searchWingetFfmpeg(tool);
     if (winget) return winget;
@@ -100,7 +129,7 @@ export function checkMediaBinaries() {
   }
 }
 
-export async function runCommandBin(bin, args, { signal, timeoutMs = 600_000 } = {}) {
+export async function runCommandBin(bin, args, { cwd, signal, timeoutMs = 600_000 } = {}) {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const combinedSignal = signal
     ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
@@ -108,6 +137,7 @@ export async function runCommandBin(bin, args, { signal, timeoutMs = 600_000 } =
 
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
+      ...(cwd ? { cwd } : {}),
       windowsHide: true,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -150,7 +180,10 @@ export async function runCommandBin(bin, args, { signal, timeoutMs = 600_000 } =
         return reject(new Error(`Quá thời gian xử lý media (${Math.round(timeoutMs / 1000)}s).`));
       }
       if (spawnError) return reject(spawnError);
-      if (code !== 0) return reject(new Error(`Lỗi FFmpeg (exit ${code}): ${stderr.slice(-900)}`));
+      if (code !== 0) {
+        const detail = (stderr.trim() || stdout.trim()).slice(-900);
+        return reject(new Error(`Lỗi FFmpeg (exit ${code}): ${detail}`));
+      }
       resolve({ stdout, stderr });
     });
   });

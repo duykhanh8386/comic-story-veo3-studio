@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   DEFAULT_ADAM_VOICE,
@@ -340,6 +341,16 @@ export async function assembleStoryMasterVideo({
         cacheDir: paths.audio,
         trimSilence: true,
         signal,
+        onRetry: ({ waitSec, proactive, attempt, maxAttempts }) => {
+          const msg = proactive
+            ? `Đang tạm nghỉ ${waitSec}s giải nhiệt luồng ElevenLabs sau 50 cảnh liên tiếp (đã xong ${ttsDone}/${selectedScenes.length} cảnh)...`
+            : `Máy chủ giọng đọc ElevenLabs tạm giới hạn tốc độ (shark block) — tự nghỉ ${waitSec}s rồi tạo tiếp Cảnh ${scene.order} (thử lại ${attempt}/${maxAttempts}, đã lưu ${ttsDone}/${selectedScenes.length} cảnh)...`;
+          onProgress?.({
+            step: 'tts_cooldown',
+            progress: 5 + Math.round((ttsDone / selectedScenes.length) * 30),
+            message: msg,
+          });
+        },
       });
       ttsDone++;
       onProgress?.({
@@ -350,23 +361,19 @@ export async function assembleStoryMasterVideo({
       return { ...res, text };
     });
 
-    const segmentFiles = [];
-    const sceneTimings = [];
-    const srtBlocks = [];
-    let runningStartSec = 0;
-
-    for (let i = 0; i < selectedScenes.length; i++) {
+    const encodeConcurrency = Math.min(3, Math.max(1, Math.floor((os.cpus()?.length || 4) / 4)));
+    let alignDone = 0;
+    const renderedSegments = await runWithConcurrency(selectedScenes, encodeConcurrency, async ({ scene, selectedClips }, i) => {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const { scene, selectedClips } = selectedScenes[i];
       const tts = ttsResults[i];
 
       onProgress?.({
         step: 'align',
-        progress: 35 + Math.round(((i + 0.2) / selectedScenes.length) * 50),
-        message: `Đang căn nhịp & dựng Cảnh ${scene.order} (${i + 1}/${selectedScenes.length})...`,
+        progress: 35 + Math.round(((alignDone + 0.15) / selectedScenes.length) * 50),
+        message: `Đang căn nhịp & dựng ${resSpec.label} Cảnh ${scene.order} (${alignDone + 1}/${selectedScenes.length} · ${encodeConcurrency} luồng)...`,
       });
 
-      const sceneDir = path.join(workDir, `scene_${i + 1}`);
+      const sceneDir = path.join(workDir, `scene_${String(i + 1).padStart(4, '0')}`);
       fs.mkdirSync(sceneDir, { recursive: true });
       const rawSceneVideo = await concatRawSceneClips(
         selectedClips.map((c) => c.filePath),
@@ -388,7 +395,7 @@ export async function assembleStoryMasterVideo({
         tailPad,
       });
 
-      const segPath = path.join(workDir, `segment_${String(i + 1).padStart(3, '0')}.mp4`);
+      const segPath = path.join(workDir, `segment_${String(i + 1).padStart(4, '0')}.mp4`);
       const vf = buildComicVideoFilter({
         width,
         height,
@@ -446,6 +453,30 @@ export async function assembleStoryMasterVideo({
       const segInfo = await probeMedia(segPath, signal);
       const actualSec = segInfo.duration || syncPlan.finalSceneSec;
 
+      alignDone += 1;
+      onProgress?.({
+        step: 'align',
+        progress: 35 + Math.round((alignDone / selectedScenes.length) * 50),
+        message: `Đã dựng xong ${alignDone}/${selectedScenes.length} cảnh ${resSpec.label}...`,
+      });
+
+      return {
+        segPath,
+        actualSec,
+        scene,
+        tts,
+        selectedClips,
+        syncPlan,
+      };
+    });
+
+    const segmentFiles = [];
+    const sceneTimings = [];
+    const srtBlocks = [];
+    let runningStartSec = 0;
+
+    for (let i = 0; i < renderedSegments.length; i++) {
+      const { segPath, actualSec, scene, tts, selectedClips, syncPlan } = renderedSegments[i];
       segmentFiles.push(segPath);
       const startSec = Math.round(runningStartSec * 1000) / 1000;
       const endSec = Math.round((runningStartSec + actualSec) * 1000) / 1000;
@@ -510,7 +541,7 @@ export async function assembleStoryMasterVideo({
           '-c:a', 'copy', '-movflags', '+faststart',
           masterVideoPath,
         ],
-        { cwd: workDir, signal, timeoutMs: 1_200_000 },
+        { cwd: workDir, signal, timeoutMs: 1_800_000 },
       );
     } else {
       fs.copyFileSync(rawMasterPath, masterVideoPath);
@@ -519,7 +550,7 @@ export async function assembleStoryMasterVideo({
     const masterAudioFile = `narration_adam_${ts}.mp3`;
     const masterAudioPath = path.join(paths.exports, masterAudioFile);
     onProgress?.({ step: 'audio_export', progress: 97, message: 'Đang xuất file âm thanh giọng đọc Adam (.mp3)...' });
-    await runCommandBin(ffmpeg, ['-v', 'error', '-nostdin', '-y', '-i', masterVideoPath, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', masterAudioPath], { signal });
+    await runCommandBin(ffmpeg, ['-v', 'error', '-nostdin', '-y', '-i', masterVideoPath, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', masterAudioPath], { signal, timeoutMs: 1_200_000 });
 
     const masterInfo = await probeMedia(masterVideoPath, signal);
     return {

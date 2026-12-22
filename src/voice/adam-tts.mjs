@@ -360,26 +360,142 @@ function findAudioUrl(node) {
   return null;
 }
 
+const RATE_LIMIT_MSG_RE = /shark\s*block|rate\s*limit|too\s*many|frequency|throttl|busy|overload|try\s*again|giới hạn|tạm bận/i;
+const TRANSIENT_NET_MSG_RE = /fetch failed|network|econnreset|etimedout|socket hang up|\b(?:500|502|503|504)\b/i;
+
+const MIN_CREATE_INTERVAL_MS = 1800;
+const PROACTIVE_BREATHER_EVERY = 50;
+const PROACTIVE_BREATHER_MS = 16_000;
+const BURST_RESET_IDLE_MS = 45_000;
+const RATE_LIMIT_BACKOFFS_MS = [18_000, 30_000, 45_000, 65_000, 90_000];
+const TRANSIENT_BACKOFFS_MS = [3_000, 6_000, 12_000];
+
+let pacerChain = Promise.resolve();
+let lastCreateAt = 0;
+let uncachedBurstCount = 0;
+let sharedCooldownUntil = 0;
+const inFlightSynthesis = new Map();
+
+export function classifyTtsError(errOrMessage, { httpStatus = 0, retCode = '' } = {}) {
+  const msg = typeof errOrMessage === 'string' ? errOrMessage : String(errOrMessage?.message || '');
+  const ret = String(retCode || '').trim();
+  const isRateLimit =
+    httpStatus === 429 ||
+    ['40200011', '429', '10008'].includes(ret) ||
+    RATE_LIMIT_MSG_RE.test(msg);
+  if (isRateLimit) return { retryable: true, isRateLimit: true, rawReason: msg || ret };
+  const isTransient =
+    httpStatus === 500 ||
+    httpStatus === 502 ||
+    httpStatus === 503 ||
+    httpStatus === 504 ||
+    TRANSIENT_NET_MSG_RE.test(msg);
+  if (isTransient) return { retryable: true, isRateLimit: false, rawReason: msg || `HTTP ${httpStatus}` };
+  return { retryable: false, isRateLimit: false, rawReason: msg || ret };
+}
+
+function triggerSharedCooldown(waitMs) {
+  const target = Date.now() + Math.max(0, Number(waitMs) || 0);
+  if (target > sharedCooldownUntil) {
+    sharedCooldownUntil = target;
+  }
+  uncachedBurstCount = 0;
+}
+
+async function acquireCreateTaskSlot(signal, onRetry) {
+  const prev = pacerChain;
+  let release;
+  pacerChain = new Promise((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const now = Date.now();
+    if (sharedCooldownUntil > now) {
+      const waitMs = sharedCooldownUntil - now;
+      onRetry?.({
+        attempt: 0,
+        maxAttempts: RATE_LIMIT_BACKOFFS_MS.length,
+        waitSec: Math.max(1, Math.ceil(waitMs / 1000)),
+        isRateLimit: true,
+        proactive: false,
+        rawReason: 'cooldown',
+      });
+      await sleep(waitMs, signal);
+    }
+    const afterCooldown = Date.now();
+    if (lastCreateAt > 0 && afterCooldown - lastCreateAt > BURST_RESET_IDLE_MS) {
+      uncachedBurstCount = 0;
+    }
+    if (uncachedBurstCount >= PROACTIVE_BREATHER_EVERY) {
+      uncachedBurstCount = 0;
+      onRetry?.({
+        attempt: 0,
+        maxAttempts: RATE_LIMIT_BACKOFFS_MS.length,
+        waitSec: Math.round(PROACTIVE_BREATHER_MS / 1000),
+        isRateLimit: false,
+        proactive: true,
+        rawReason: 'proactive_breather',
+      });
+      await sleep(PROACTIVE_BREATHER_MS, signal);
+    }
+    const elapsed = Date.now() - lastCreateAt;
+    if (lastCreateAt > 0 && elapsed < MIN_CREATE_INTERVAL_MS) {
+      await sleep(MIN_CREATE_INTERVAL_MS - elapsed, signal);
+    }
+    lastCreateAt = Date.now();
+    uncachedBurstCount += 1;
+  } finally {
+    release();
+  }
+}
+
 async function postJson({ url, headers, body }, signal) {
-  const res = await fetch(url, { method: 'POST', headers, body, signal });
+  let res;
+  try {
+    res = await fetch(url, { method: 'POST', headers, body, signal });
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+    const classified = classifyTtsError(err);
+    const wrapped = new Error(`Lỗi kết nối máy chủ TTS: ${err?.message || 'network error'}`);
+    wrapped.retryable = classified.retryable || true;
+    wrapped.isRateLimit = classified.isRateLimit;
+    wrapped.rawReason = classified.rawReason;
+    throw wrapped;
+  }
   if (res.status === 429) {
     const err = new Error('CapCut/ElevenLabs đang giới hạn lượt tạo (HTTP 429).');
     err.retryable = true;
+    err.isRateLimit = true;
+    err.rawReason = 'HTTP 429';
     throw err;
   }
   if (!res.ok) {
-    throw new Error(`Dịch vụ TTS trả về HTTP ${res.status}.`);
+    const classified = classifyTtsError(`HTTP ${res.status}`, { httpStatus: res.status });
+    const err = new Error(`Dịch vụ TTS trả về HTTP ${res.status}.`);
+    err.retryable = classified.retryable;
+    err.isRateLimit = classified.isRateLimit;
+    err.rawReason = classified.rawReason;
+    throw err;
   }
   const data = await res.json();
-  if (String(data?.ret) === '40200011' || String(data?.ret) === '429') {
-    const err = new Error('CapCut/ElevenLabs đang bận (rate limit).');
-    err.retryable = true;
-    throw err;
+  const ret = String(data?.ret ?? '');
+  const errmsg = String(data?.errmsg ?? '');
+  if (ret && ret !== '0') {
+    const classified = classifyTtsError(errmsg, { retCode: ret });
+    if (classified.isRateLimit) {
+      const err = new Error(errmsg || `CapCut/ElevenLabs đang giới hạn lượt tạo (code ${ret}).`);
+      err.retryable = true;
+      err.isRateLimit = true;
+      err.rawReason = errmsg || ret;
+      throw err;
+    }
   }
   return data;
 }
 
-async function synthesizeChunkOnce({ text, voiceConfig, rate, signal }) {
+async function synthesizeChunkOnce({ text, voiceConfig, rate, signal, onRetry }) {
   const { request, bindId, reqKey } = buildCreateTaskRequest(
     {
       voice: voiceConfig.providerVoiceId,
@@ -392,13 +508,21 @@ async function synthesizeChunkOnce({ text, voiceConfig, rate, signal }) {
     device,
   );
 
+  await acquireCreateTaskSlot(signal, onRetry);
   const created = await postJson(request, signal);
   const task = created?.data?.tasks?.[0];
   if (String(created?.ret) !== '0' || !task) {
-    throw new Error(`Không tạo được giọng đọc ${voiceConfig.name}: ${created?.errmsg || 'không rõ lý do'}`);
+    const reason = String(created?.errmsg || 'không rõ lý do');
+    const classified = classifyTtsError(reason, { retCode: String(created?.ret ?? '') });
+    const err = new Error(`Không tạo được giọng đọc ${voiceConfig.name}: ${reason}`);
+    err.retryable = classified.retryable;
+    err.isRateLimit = classified.isRateLimit;
+    err.rawReason = reason;
+    throw err;
   }
 
-  const deadline = Date.now() + TASK_TIMEOUT_MS;
+  let deadline = Date.now() + TASK_TIMEOUT_MS;
+  let queryRetries = 0;
   while (Date.now() < deadline) {
     await sleep(POLL_INTERVAL_MS, signal);
     const statusReq = buildQueryTaskRequest(
@@ -411,7 +535,19 @@ async function synthesizeChunkOnce({ text, voiceConfig, rate, signal }) {
       },
       device,
     );
-    const statusRes = await postJson(statusReq, signal);
+    let statusRes;
+    try {
+      statusRes = await postJson(statusReq, signal);
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      if (err?.retryable && queryRetries < 4) {
+        queryRetries += 1;
+        deadline += 4000;
+        await sleep(4000, signal);
+        continue;
+      }
+      throw err;
+    }
     const cur = statusRes?.data?.tasks?.[0];
     const state = String(cur?.status ?? '').toLowerCase();
     if (['failed', 'error', 'cancelled', 'canceled'].includes(state)) {
@@ -425,26 +561,57 @@ async function synthesizeChunkOnce({ text, voiceConfig, rate, signal }) {
       return Buffer.from(await audioRes.arrayBuffer());
     }
   }
-  throw new Error('Hết thời gian chờ tạo giọng đọc ElevenLabs Adam.');
+  throw new Error('Hết thời gian chờ tạo giọng đọc ElevenLabs.');
 }
 
-async function synthesizeChunkWithRetry(params) {
-  const backoffs = [2500, 5000, 9000];
-  let lastErr;
-  for (let attempt = 0; attempt <= backoffs.length; attempt++) {
+export async function runWithTtsRetry(worker, { signal, onRetry, rateLimitBackoffs = RATE_LIMIT_BACKOFFS_MS, transientBackoffs = TRANSIENT_BACKOFFS_MS } = {}) {
+  let rlAttempts = 0;
+  let trAttempts = 0;
+  while (true) {
     try {
-      return await synthesizeChunkOnce(params);
+      return await worker();
     } catch (err) {
       if (err?.name === 'AbortError') throw err;
-      lastErr = err;
-      if (attempt < backoffs.length && (err?.retryable || /429|rate limit|giới hạn/i.test(String(err?.message)))) {
-        await sleep(backoffs[attempt], params.signal);
+      const classified = classifyTtsError(err);
+      const isRl = Boolean(err?.isRateLimit || classified.isRateLimit);
+      const isRetryable = Boolean(err?.retryable || classified.retryable);
+      if (isRl && rlAttempts < rateLimitBackoffs.length) {
+        const waitMs = rateLimitBackoffs[rlAttempts++];
+        triggerSharedCooldown(waitMs);
+        onRetry?.({
+          attempt: rlAttempts,
+          maxAttempts: rateLimitBackoffs.length,
+          waitSec: Math.round(waitMs / 1000),
+          isRateLimit: true,
+          proactive: false,
+          rawReason: err?.rawReason || err?.message || 'rate_limit',
+        });
+        await sleep(waitMs, signal);
+        continue;
+      }
+      if (!isRl && isRetryable && trAttempts < transientBackoffs.length) {
+        const waitMs = transientBackoffs[trAttempts++];
+        onRetry?.({
+          attempt: trAttempts,
+          maxAttempts: transientBackoffs.length,
+          waitSec: Math.round(waitMs / 1000),
+          isRateLimit: false,
+          proactive: false,
+          rawReason: err?.rawReason || err?.message || 'transient',
+        });
+        await sleep(waitMs, signal);
         continue;
       }
       throw err;
     }
   }
-  throw lastErr;
+}
+
+async function synthesizeChunkWithRetry(params) {
+  return runWithTtsRetry(() => synthesizeChunkOnce(params), {
+    signal: params.signal,
+    onRetry: params.onRetry,
+  });
 }
 
 export async function synthesizeSpeechToFile({
@@ -454,6 +621,7 @@ export async function synthesizeSpeechToFile({
   cacheDir,
   trimSilence = true,
   signal,
+  onRetry,
 }) {
   const cleanText = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (!cleanText) {
@@ -485,28 +653,44 @@ export async function synthesizeSpeechToFile({
     }
   }
 
-  const chunks = splitTextForTts(cleanText);
-  const buffers = [];
-  for (const chunk of chunks) {
-    buffers.push(await synthesizeChunkWithRetry({ text: chunk, voiceConfig, rate, signal }));
+  // Deduplicate identical concurrent synthesis requests (bypass when caller already aborted)
+  if (!signal?.aborted && inFlightSynthesis.has(finalPath)) {
+    return inFlightSynthesis.get(finalPath);
   }
 
-  const rawPath = path.join(cacheDir, `tts_${key}_raw.mp3`);
-  fs.writeFileSync(rawPath, Buffer.concat(buffers));
-
-  try {
-    if (trimSilence) {
-      const trimmed = await trimAudioSilence(rawPath, finalPath, signal);
-      return { path: finalPath, duration: trimmed.duration, cached: false, voiceName: voiceConfig.name };
+  const jobPromise = (async () => {
+    const chunks = splitTextForTts(cleanText);
+    const buffers = [];
+    for (const chunk of chunks) {
+      buffers.push(await synthesizeChunkWithRetry({ text: chunk, voiceConfig, rate, signal, onRetry }));
     }
-    fs.renameSync(rawPath, finalPath);
-    const info = await probeMedia(finalPath, signal);
-    return { path: finalPath, duration: info.duration, cached: false, voiceName: voiceConfig.name };
-  } finally {
+
+    const rawPath = path.join(cacheDir, `tts_${key}_raw.mp3`);
+    fs.writeFileSync(rawPath, Buffer.concat(buffers));
+
     try {
-      if (fs.existsSync(rawPath)) fs.unlinkSync(rawPath);
-    } catch {
-      // ignore
+      if (trimSilence) {
+        const trimmed = await trimAudioSilence(rawPath, finalPath, signal);
+        return { path: finalPath, duration: trimmed.duration, cached: false, voiceName: voiceConfig.name };
+      }
+      fs.renameSync(rawPath, finalPath);
+      const info = await probeMedia(finalPath, signal);
+      return { path: finalPath, duration: info.duration, cached: false, voiceName: voiceConfig.name };
+    } finally {
+      try {
+        if (fs.existsSync(rawPath)) fs.unlinkSync(rawPath);
+      } catch {
+        // ignore
+      }
+    }
+  })();
+
+  inFlightSynthesis.set(finalPath, jobPromise);
+  try {
+    return await jobPromise;
+  } finally {
+    if (inFlightSynthesis.get(finalPath) === jobPromise) {
+      inFlightSynthesis.delete(finalPath);
     }
   }
 }

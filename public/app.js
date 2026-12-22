@@ -331,7 +331,8 @@ function collectSettingsFromUI() {
     voiceId: $('voiceSelect').value || state.health?.adamVoice?.id,
     syncMode: $('syncModeSelect').value || 'smart',
     outputResolution: $('outputResolutionSelect')?.value || '1080p',
-    keepAmbientAudio: $('chkKeepAmbient').checked,
+    veoAudioMode: $('veoAudioModeSelect')?.value || 'sfx_only',
+    keepAmbientAudio: ($('veoAudioModeSelect')?.value || 'sfx_only') !== 'mute',
     burnSubtitles: $('chkBurnSubs').checked,
   };
 }
@@ -424,7 +425,7 @@ function renderProject() {
   populateVoiceSelectForLanguage(projLang, s.voiceId);
   $('syncModeSelect').value = s.syncMode || 'smart';
   if ($('outputResolutionSelect')) $('outputResolutionSelect').value = s.outputResolution || '1080p';
-  $('chkKeepAmbient').checked = Boolean(s.keepAmbientAudio);
+  if ($('veoAudioModeSelect')) $('veoAudioModeSelect').value = s.veoAudioMode || 'sfx_only';
   $('chkBurnSubs').checked = Boolean(s.burnSubtitles);
 
   renderCustomRefs();
@@ -1368,11 +1369,20 @@ function renderMasterOutput() {
     const selectedRes = $('outputResolutionSelect')?.value || '1080p';
     const targetTier = selectedRes === '1440p' ? '1440p' : '1080p';
     const targetMax = targetTier === '1440p' ? 2560 : 1920;
-    upBtn.hidden = !(maxDim > 0 && maxDim < targetMax);
-    upBtn.textContent =
-      targetTier === '1440p'
-        ? '✨ Nâng nhanh Video này lên 2K 1440p'
-        : '✨ Nâng nhanh Video này lên 1080p Full HD';
+    const needsUpgrade = maxDim > 0 && maxDim < targetMax;
+    const needsCasResharpen = maxDim >= 1900 && out.enhancerVersion !== 'cas_v1.2';
+    upBtn.hidden = !(needsUpgrade || needsCasResharpen);
+    if (needsUpgrade) {
+      upBtn.textContent =
+        targetTier === '1440p'
+          ? '✨ Nâng nhanh Video này lên 2K 1440p (CAS Pro)'
+          : '✨ Nâng nhanh Video này lên 1080p Full HD (CAS Pro)';
+    } else {
+      upBtn.textContent =
+        targetTier === '1440p'
+          ? '✨ Làm nét lại nét vẽ 2K 1440p (CAS Pro)'
+          : '✨ Làm nét lại nét vẽ 1080p (CAS Pro)';
+    }
     upBtn.onclick = () =>
       startJob(`/api/projects/${encodeURIComponent(state.project.id)}/jobs/upscale-master`, {
         outputResolution: targetTier,
@@ -1777,7 +1787,7 @@ async function init() {
     'voiceSelect',
     'syncModeSelect',
     'outputResolutionSelect',
-    'chkKeepAmbient',
+    'veoAudioModeSelect',
     'chkBurnSubs',
   ]) {
     $(id).addEventListener('input', () => {
@@ -2087,7 +2097,8 @@ async function init() {
       voiceId: $('voiceSelect').value,
       syncMode: $('syncModeSelect').value,
       outputResolution: $('outputResolutionSelect')?.value || '1080p',
-      keepAmbientAudio: $('chkKeepAmbient').checked,
+      veoAudioMode: $('veoAudioModeSelect')?.value || 'sfx_only',
+      keepAmbientAudio: ($('veoAudioModeSelect')?.value || 'sfx_only') !== 'mute',
       burnSubtitles: $('chkBurnSubs').checked,
     });
 

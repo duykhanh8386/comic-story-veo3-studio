@@ -761,6 +761,11 @@ function buildApp() {
       const paths = getProjectPaths(p.id);
       const requestedLang = normalizeLanguageCode(req.body?.language || p.settings?.language || 'vi');
       const voiceConfig = resolveVoiceForLanguage(req.body?.voiceId || p.settings?.voiceId, requestedLang);
+      const requestedVeoAudioMode = ['sfx_only', 'mute', 'raw_ambient'].includes(String(req.body?.veoAudioMode || ''))
+        ? req.body.veoAudioMode
+        : typeof req.body?.keepAmbientAudio === 'boolean'
+          ? (req.body.keepAmbientAudio ? 'sfx_only' : 'mute')
+          : (p.settings?.veoAudioMode || 'sfx_only');
       const syncOptions = {
         language: requestedLang,
         outputResolution: req.body?.outputResolution || p.settings?.outputResolution || '1080p',
@@ -768,7 +773,8 @@ function buildApp() {
         minVoiceRate: req.body?.minVoiceRate ?? p.settings?.minVoiceRate ?? 0.92,
         maxVoiceRate: req.body?.maxVoiceRate ?? p.settings?.maxVoiceRate ?? 1.2,
         maxVideoSpeedup: req.body?.maxVideoSpeedup ?? p.settings?.maxVideoSpeedup ?? 1.25,
-        keepAmbientAudio: Boolean(req.body?.keepAmbientAudio ?? p.settings?.keepAmbientAudio ?? false),
+        veoAudioMode: requestedVeoAudioMode,
+        keepAmbientAudio: requestedVeoAudioMode !== 'mute',
         burnSubtitles: Boolean(req.body?.burnSubtitles ?? p.settings?.burnSubtitles ?? false),
       };
       updateProject(p.id, (proj) => {
@@ -776,6 +782,7 @@ function buildApp() {
         proj.settings.outputResolution = syncOptions.outputResolution;
         proj.settings.voiceId = voiceConfig.id;
         proj.settings.syncMode = syncOptions.syncMode;
+        proj.settings.veoAudioMode = syncOptions.veoAudioMode;
         proj.settings.keepAmbientAudio = syncOptions.keepAmbientAudio;
         proj.settings.burnSubtitles = syncOptions.burnSubtitles;
       });

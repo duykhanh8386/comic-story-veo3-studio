@@ -59,7 +59,8 @@ export function createDefaultSettings() {
     minVoiceRate: 0.92,
     maxVoiceRate: 1.2,
     maxVideoSpeedup: 1.25,
-    keepAmbientAudio: false,
+    keepAmbientAudio: true,
+    veoAudioMode: 'sfx_only',
     outputResolution: '1080p',
     includeSrt: true,
     burnSubtitles: false,
@@ -191,7 +192,14 @@ export function getProject(id) {
         : sampleText
           ? detectTextLanguage(sampleText)
           : 'vi');
-  data.settings = { ...createDefaultSettings(), ...rawSettings, language: inferredLang };
+  const migratedVeoAudioMode = rawSettings.veoAudioMode || 'sfx_only';
+  data.settings = {
+    ...createDefaultSettings(),
+    ...rawSettings,
+    language: inferredLang,
+    veoAudioMode: migratedVeoAudioMode,
+    keepAmbientAudio: migratedVeoAudioMode !== 'mute',
+  };
   data.settings.voiceId = resolveVoiceForLanguage(data.settings.voiceId, data.settings.language).id;
   data.customReferences = Array.isArray(data.customReferences) ? data.customReferences : [];
   data.scenes = Array.isArray(data.scenes) ? data.scenes : [];

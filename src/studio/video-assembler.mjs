@@ -141,7 +141,7 @@ export function resolveOutputDimensions(aspectRatio = '16:9', resolutionTier = '
       width: isVertical ? 1440 : 2560,
       height: isVertical ? 2560 : 1440,
       sharpen: true,
-      crf: '18',
+      crf: '17',
     };
   }
   if (raw === '720p' || raw === 'hd') {
@@ -160,23 +160,77 @@ export function resolveOutputDimensions(aspectRatio = '16:9', resolutionTier = '
     width: isVertical ? 1080 : 1920,
     height: isVertical ? 1920 : 1080,
     sharpen: true,
-    crf: '18',
+    crf: '17',
   };
 }
 
-async function concatRawSceneClips(clipPaths, outPath, width, height, signal, { keepAudio = false, sharpen = false, crf = '18' } = {}) {
+export function buildComicVideoFilter({ width, height, sharpen = true, videoStretch = null, includeFps = true }) {
+  const filters = [];
+  if (sharpen) {
+    // Remove 720p H.264 mosquito noise around black comic ink outlines before scaling
+    filters.push('hqdn3d=1.2:1.0:2.0:1.5');
+    filters.push(`scale=${width}:${height}:flags=lanczos+accurate_rnd+full_chroma_int:force_original_aspect_ratio=decrease`);
+    filters.push(`pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`);
+    // AMD FidelityFX Contrast Adaptive Sharpening + tight 3x3 micro-stroke sharpen for crisp hand-drawn linework
+    filters.push('cas=0.65');
+    filters.push('unsharp=3:3:0.45:3:3:0.0');
+  } else {
+    filters.push(`scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`);
+    filters.push(`pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`);
+  }
+  filters.push('setsar=1');
+  if (videoStretch !== null && Number.isFinite(Number(videoStretch))) {
+    filters.push(`setpts=${Number(videoStretch).toFixed(6)}*PTS`);
+  }
+  if (includeFps) filters.push('fps=30');
+  filters.push('format=yuv420p');
+  return filters.join(',');
+}
+
+export function resolveVeoAudioMode(syncOptions = {}, projectSettings = {}) {
+  const explicit = String(syncOptions.veoAudioMode || '').toLowerCase().trim();
+  if (['sfx_only', 'mute', 'raw_ambient'].includes(explicit)) return explicit;
+  if (typeof syncOptions.keepAmbientAudio === 'boolean') {
+    return syncOptions.keepAmbientAudio ? 'sfx_only' : 'mute';
+  }
+  const projExplicit = String(projectSettings.veoAudioMode || '').toLowerCase().trim();
+  if (['sfx_only', 'mute', 'raw_ambient'].includes(projExplicit)) return projExplicit;
+  if (typeof projectSettings.keepAmbientAudio === 'boolean') {
+    return projectSettings.keepAmbientAudio ? 'sfx_only' : 'mute';
+  }
+  return 'sfx_only';
+}
+
+function buildVeoSfxFilterChain(stretchRatio, veoAudioMode, targetSec) {
+  const base = [
+    buildAtempoChain(stretchRatio),
+    'aformat=sample_rates=44100:channel_layouts=stereo',
+  ];
+  if (veoAudioMode === 'sfx_only') {
+    // Suppress center-panned human speech (Mid) while preserving stereo SFX/foley (Side),
+    // carve out vocal formant frequencies (520–2550 Hz), keep crisp transient sparkle
+    base.push(
+      'stereotools=mlev=0.22:slev=1.18',
+      'highpass=f=85',
+      'equalizer=f=520:t=q:w=1.0:g=-11',
+      'equalizer=f=1380:t=q:w=1.05:g=-13',
+      'equalizer=f=2550:t=q:w=1.15:g=-11',
+      'treble=g=3.5:f=4200',
+      'volume=0.28',
+    );
+  } else {
+    base.push('volume=0.12');
+  }
+  base.push('apad', `atrim=0:${targetSec.toFixed(3)}`, 'asetpts=PTS-STARTPTS');
+  return base.join(',');
+}
+
+async function concatRawSceneClips(clipPaths, outPath, width, height, signal, { keepAudio = false, sharpen = false, crf = '17' } = {}) {
   if (clipPaths.length === 1) return clipPaths[0];
   const { ffmpeg } = resolveMediaBinaries();
   const tmpDir = path.dirname(outPath);
   const normFiles = [];
-  const scaleFilters = [
-    `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`,
-    `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`,
-    ...(sharpen ? ['unsharp=5:5:0.55:5:5:0.0'] : []),
-    'setsar=1',
-    'fps=30',
-    'format=yuv420p',
-  ].join(',');
+  const scaleFilters = buildComicVideoFilter({ width, height, sharpen, includeFps: true });
   for (let i = 0; i < clipPaths.length; i++) {
     const info = await probeMedia(clipPaths[i], signal);
     const segOut = path.join(tmpDir, `pre_norm_${i}.mp4`);
@@ -248,7 +302,8 @@ export async function assembleStoryMasterVideo({
   const minVoiceRate = Number(syncOptions.minVoiceRate ?? project.settings?.minVoiceRate ?? 0.92);
   const maxVoiceRate = Number(syncOptions.maxVoiceRate ?? project.settings?.maxVoiceRate ?? 1.2);
   const maxVideoSpeedup = Number(syncOptions.maxVideoSpeedup ?? project.settings?.maxVideoSpeedup ?? 1.25);
-  const keepAmbientAudio = Boolean(syncOptions.keepAmbientAudio ?? project.settings?.keepAmbientAudio ?? false);
+  const veoAudioMode = resolveVeoAudioMode(syncOptions, project.settings || {});
+  const keepAmbientAudio = veoAudioMode !== 'mute';
   const burnSubtitles = Boolean(syncOptions.burnSubtitles ?? project.settings?.burnSubtitles ?? false);
   const autoTranslate = syncOptions.autoTranslate !== false;
   const leadIn = 0.08;
@@ -334,15 +389,13 @@ export async function assembleStoryMasterVideo({
       });
 
       const segPath = path.join(workDir, `segment_${String(i + 1).padStart(3, '0')}.mp4`);
-      const vf = [
-        `scale=${width}:${height}:flags=lanczos:force_original_aspect_ratio=decrease`,
-        `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`,
-        ...(resSpec.sharpen ? ['unsharp=5:5:0.55:5:5:0.0'] : []),
-        'setsar=1',
-        `setpts=${syncPlan.videoStretch.toFixed(6)}*PTS`,
-        'fps=30',
-        'format=yuv420p',
-      ].join(',');
+      const vf = buildComicVideoFilter({
+        width,
+        height,
+        sharpen: resSpec.sharpen,
+        videoStretch: syncPlan.videoStretch,
+        includeFps: true,
+      });
 
       const args = ['-v', 'error', '-nostdin', '-y', '-i', rawSceneVideo];
       const delayMs = Math.round(leadIn * 1000);
@@ -357,11 +410,13 @@ export async function assembleStoryMasterVideo({
         voiceFilters.push('apad');
 
         if (keepAmbientAudio && videoInfo.hasAudio) {
+          const sfxChain = buildVeoSfxFilterChain(1 / syncPlan.videoStretch, veoAudioMode, syncPlan.finalSceneSec);
           const fc =
             `[0:v]${vf}[v];` +
-            `[1:a]${voiceFilters.join(',')},atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.025,afade=t=out:st=${fadeOutStart}:d=0.045[vo];` +
-            `[0:a]${buildAtempoChain(1 / syncPlan.videoStretch)},aformat=sample_rates=44100:channel_layouts=stereo,volume=0.14,apad,atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS[bg];` +
-            `[vo][bg]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]`;
+            `[1:a]${voiceFilters.join(',')},atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.025,afade=t=out:st=${fadeOutStart}:d=0.045,asplit=2[vo_main][vo_sc];` +
+            `[0:a]${sfxChain}[sfx_raw];` +
+            `[sfx_raw][vo_sc]sidechaincompress=threshold=0.022:ratio=7:attack=12:release=260[sfx_duck];` +
+            `[vo_main][sfx_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]`;
           args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
         } else {
           // Pure TTS narration track: completely discard Veo 3's [0:a] audio stream!
@@ -371,9 +426,8 @@ export async function assembleStoryMasterVideo({
           args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
         }
       } else if (keepAmbientAudio && videoInfo.hasAudio) {
-        const fc =
-          `[0:v]${vf}[v];` +
-          `[0:a]${buildAtempoChain(1 / syncPlan.videoStretch)},aformat=sample_rates=44100:channel_layouts=stereo,apad,atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS[a]`;
+        const sfxChain = buildVeoSfxFilterChain(1 / syncPlan.videoStretch, veoAudioMode, syncPlan.finalSceneSec);
+        const fc = `[0:v]${vf}[v];[0:a]${sfxChain}[a]`;
         args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
       } else {
         args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
@@ -478,7 +532,10 @@ export async function assembleStoryMasterVideo({
       voiceId: chosenVoice.id,
       voiceName: chosenVoice.name,
       syncMode,
+      veoAudioMode,
       outputResolution: resSpec.tier,
+      comicSharpened: resSpec.sharpen,
+      enhancerVersion: resSpec.sharpen ? 'cas_v1.2' : 'standard',
       width: masterInfo.width || width,
       height: masterInfo.height || height,
       totalDurationSec: Math.round((masterInfo.duration || runningStartSec) * 1000) / 1000,
@@ -529,16 +586,15 @@ export async function upscaleExistingMasterVideo({
   onProgress?.({
     step: 'upscale',
     progress: 15,
-    message: `Đang nâng cấp Video Lớn lên ${resSpec.label} (${resSpec.width}×${resSpec.height}) với bộ lọc làm nét Lanczos...`,
+    message: `Đang nâng cấp & làm nét Video Lớn lên ${resSpec.label} (${resSpec.width}×${resSpec.height}) với bộ lọc CAS Pro...`,
   });
 
-  const vf = [
-    `scale=${resSpec.width}:${resSpec.height}:flags=lanczos:force_original_aspect_ratio=decrease`,
-    `pad=${resSpec.width}:${resSpec.height}:(ow-iw)/2:(oh-ih)/2:color=black`,
-    ...(resSpec.sharpen ? ['unsharp=5:5:0.55:5:5:0.0'] : []),
-    'setsar=1',
-    'format=yuv420p',
-  ].join(',');
+  const vf = buildComicVideoFilter({
+    width: resSpec.width,
+    height: resSpec.height,
+    sharpen: resSpec.sharpen,
+    includeFps: false,
+  });
 
   await runCommandBin(
     ffmpeg,
@@ -565,6 +621,8 @@ export async function upscaleExistingMasterVideo({
     masterVideoFile,
     masterVideoPath,
     outputResolution: resSpec.tier,
+    comicSharpened: resSpec.sharpen,
+    enhancerVersion: resSpec.sharpen ? 'cas_v1.2' : 'standard',
     width: info.width || resSpec.width,
     height: info.height || resSpec.height,
     totalDurationSec: Math.round((info.duration || prev?.totalDurationSec || 0) * 1000) / 1000,

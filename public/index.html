@@ -381,17 +381,23 @@
               <div>
                 <label for="outputResolutionSelect">Độ phân giải Video Lớn xuất ra (Final Output)</label>
                 <select id="outputResolutionSelect" class="select">
-                  <option value="1080p" selected>Full HD 1080p (1920×1080 / 1080×1920 · Làm nét nét vẽ Lanczos — Mặc định)</option>
-                  <option value="1440p">2K QHD 1440p (2560×1440 / 1440×2560 · Siêu nét chuẩn YouTube)</option>
+                  <option value="1080p" selected>Full HD 1080p (1920×1080 / 1080×1920 · Làm nét nét mực CAS Pro — Mặc định)</option>
+                  <option value="1440p">2K QHD 1440p (2560×1440 / 1440×2560 · Siêu nét CAS Pro chuẩn YouTube)</option>
                   <option value="720p">HD 720p (1280×720 / 720×1280 · Gốc Veo 3.1 Lite · Nhẹ &amp; xuất nhanh)</option>
                 </select>
               </div>
 
+              <div>
+                <label for="veoAudioModeSelect">Âm thanh nền &amp; Sound Effect từ video con Veo 3</label>
+                <select id="veoAudioModeSelect" class="select">
+                  <option value="sfx_only" selected>🔊 Chỉ giữ Sound Effect &amp; Tự lọc bỏ giọng nói nhân vật trong video con (Khuyên dùng)</option>
+                  <option value="mute">🔇 Tắt hoàn toàn tiếng video con (Chỉ dùng 100% giọng Mori sạch tuyệt đối)</option>
+                  <option value="raw_ambient">🔈 Giữ nguyên tiếng gốc Veo nhỏ 12% (Không lọc giọng nhân vật)</option>
+                </select>
+                <p class="hint">Chế độ <strong>Sound Effect</strong> tự khử dải giọng nói trung tâm (Mid + EQ 520–2550 Hz) và tự động né tiếng (sidechain ducking) mỗi khi giọng kể cất lên.</p>
+              </div>
+
               <div class="checkbox-stack">
-                <label class="switch-label">
-                  <input id="chkKeepAmbient" type="checkbox" />
-                  <span>Giữ nhẹ âm thanh nền gốc của Veo (14%) bên dưới giọng Adam</span>
-                </label>
                 <label class="switch-label">
                   <input id="chkBurnSubs" type="checkbox" />
                   <span>Chèn cứng phụ đề trực tiếp lên hình Video Lớn</span>

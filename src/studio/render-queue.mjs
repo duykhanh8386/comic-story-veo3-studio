@@ -429,6 +429,10 @@ export function createRenderQueue({ resolveReferenceItems }) {
     mutateProject(task.projectId, (proj) => {
       const s = proj.scenes.find((x) => x.id === liveScene.id);
       if (s) {
+        s.sceneSetting = liveScene.sceneSetting;
+        s.sceneAction = liveScene.sceneAction;
+        s.imagePrompt = liveScene.imagePrompt;
+        s.videoPrompt = liveScene.videoPrompt;
         s.status = 'generating_image';
         s.lastError = null;
       }
@@ -698,6 +702,10 @@ export function createRenderQueue({ resolveReferenceItems }) {
       mutateProject(task.projectId, (proj) => {
         const s = proj.scenes.find((x) => x.id === submitScene.id);
         if (s) {
+          s.sceneSetting = submitScene.sceneSetting;
+          s.sceneAction = submitScene.sceneAction;
+          s.imagePrompt = submitScene.imagePrompt;
+          s.videoPrompt = submitScene.videoPrompt;
           s.status = 'generating_video';
           s.lastError = null;
         }

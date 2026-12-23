@@ -47,6 +47,12 @@ import {
   updateProject,
 } from './studio/story-store.mjs';
 import { createRenderQueue } from './studio/render-queue.mjs';
+import {
+  applyAiDirectorPlan,
+  getAntigravityBridgeStatus,
+  installAntigravityBridge,
+  updateAiDirectedScenes,
+} from './studio/ai-director-bridge.mjs';
 import { translateTextsBatch } from './studio/translator.mjs';
 import { assembleStoryMasterVideo, upscaleExistingMasterVideo } from './studio/video-assembler.mjs';
 import { applyLatestUpdate, checkLatestUpdate, getLocalVersionInfo } from './updater.mjs';
@@ -863,6 +869,60 @@ function buildApp() {
     else if (process.platform === 'darwin') spawn('open', ['-R', fp], { detached: true, stdio: 'ignore' }).unref();
     else spawn('xdg-open', [path.dirname(fp)], { detached: true, stdio: 'ignore' }).unref();
     res.json({ ok: true });
+  });
+
+  // Antigravity AI Director Bridge (MCP + Global Skill + Direct JSON Import)
+  app.get('/api/antigravity/status', (_req, res) => {
+    try {
+      res.json({ ok: true, ...getAntigravityBridgeStatus() });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/antigravity/install-bridge', (req, res) => {
+    try {
+      const origin = `${req.protocol}://${req.get('host')}`;
+      const status = installAntigravityBridge({ serverOrigin: origin });
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/ai-director/import', (req, res) => {
+    try {
+      const result = applyAiDirectorPlan(req.body || {});
+      res.json({
+        ok: true,
+        project: result.project,
+        chosenVoice: result.chosenVoice,
+        effectiveLang: result.effectiveLang,
+        sceneCount: result.sceneCount,
+        preservedCount: result.preservedCount,
+        pacingWarnings: result.pacingWarnings,
+      });
+    } catch (err) {
+      res.status(err.status || 400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.patch('/api/ai-director/projects/:id/scenes', (req, res) => {
+    try {
+      const result = updateAiDirectedScenes({
+        projectId: req.params.id,
+        ...(req.body || {}),
+      });
+      res.json({
+        ok: true,
+        project: result.project,
+        chosenVoice: result.chosenVoice,
+        effectiveLang: result.effectiveLang,
+        updatedCount: result.updatedCount,
+      });
+    } catch (err) {
+      res.status(err.status || 400).json({ ok: false, error: err.message });
+    }
   });
 
   return app;

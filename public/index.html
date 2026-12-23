@@ -24,6 +24,10 @@
     </div>
 
     <div class="topbar-right">
+      <button id="btnOpenAntigravity" class="updater-pill" type="button" title="Kết nối Antigravity AI để tự phân bố khung cảnh &amp; giọng kể theo kịch bản">
+        <span class="dot" id="agDot"></span>
+        <span id="agPillText">✨ Antigravity AI</span>
+      </button>
       <button id="btnOpenUpdater" class="updater-pill" type="button" title="Kiểm tra &amp; cập nhật tool theo commit mới nhất trên GitHub">
         <span class="dot" id="updateDot"></span>
         <span id="updaterPillText">🔄 Cập nhật Tool</span>
@@ -194,6 +198,9 @@
               </button>
               <button id="btnPlanAndRenderAll" class="btn btn-accent btn-lg" type="button">
                 🚀 Phân Tích Kịch Bản &amp; Render 1 Thể Lần Lượt Tất Cả Cảnh Luôn
+              </button>
+              <button id="btnOpenAntigravityFromScript" class="btn btn-secondary btn-lg" type="button">
+                ✨ Phân Cảnh &amp; Chọn Giọng Kể Bằng Antigravity AI
               </button>
             </div>
           </div>
@@ -515,6 +522,47 @@
         <button id="btnApplyUpdate" type="button" class="btn btn-primary" disabled>⚡ Cập nhật ngay lên Commit mới nhất</button>
       </div>
       <p class="hint">Khi cập nhật, toàn bộ <strong>dự án, video đã tạo và phiên đăng nhập Chrome Google Flow</strong> được giữ nguyên 100%.</p>
+    </div>
+  </dialog>
+
+  <!-- Antigravity AI Director Bridge Modal -->
+  <dialog id="antigravityDialog" class="modal">
+    <div class="modal-head">
+      <h2>✨ Kết nối Antigravity AI Director</h2>
+      <button type="button" class="btn btn-ghost btn-icon" data-close-dialog="antigravityDialog" aria-label="Đóng">✕</button>
+    </div>
+    <div class="modal-body stack">
+      <div class="updater-box">
+        <small>Trạng thái cầu nối MCP &amp; Skill Antigravity</small>
+        <strong id="agStatusHeadline">Đang kiểm tra...</strong>
+        <span id="agStatusDetail" class="muted"></span>
+      </div>
+
+      <div class="row-gap" style="flex-wrap:wrap">
+        <button id="btnInstallAntigravityBridge" type="button" class="btn btn-primary btn-sm">⚡ Tự động kết nối / Cài lại cầu nối Antigravity</button>
+        <button id="btnSyncFromAntigravity" type="button" class="btn btn-secondary btn-sm">🔄 Đồng bộ ngay từ Antigravity</button>
+      </div>
+
+      <div>
+        <div class="label-row">
+          <label for="agPromptTemplate">Lệnh gửi sang khung chat Antigravity (đã gắn sẵn kịch bản hiện tại)</label>
+          <button id="btnCopyAgPrompt" type="button" class="btn btn-accent btn-sm">📋 Copy lệnh gửi Antigravity</button>
+        </div>
+        <textarea id="agPromptTemplate" class="textarea textarea-sm" readonly style="min-height:115px"></textarea>
+        <p class="hint" style="margin-top:4px">Chỉ cần dán lệnh này (hoặc gõ ý tưởng bất kỳ) vào Antigravity — AI sẽ tự chọn giọng kể, chia cảnh 4s/6s/8s, viết khung cảnh, hoạt cảnh, SFX-only rồi <strong>bắn thẳng vào app này</strong>.</p>
+      </div>
+
+      <details class="prompt-details">
+        <summary>📥 Dán JSON phân cảnh từ Antigravity (phương án dự phòng khi copy tay)</summary>
+        <div class="stack" style="margin-top:8px">
+          <textarea id="agJsonImportInput" class="textarea textarea-sm" placeholder='{"name":"Tên dự án","language":"ko","voiceId":"Chang wook","scenes":[{"narrationText":"...","sceneSetting":"...","sceneAction":"...","sfxPrompt":"..."}]}'></textarea>
+          <div class="row-end">
+            <button id="btnImportAgJson" type="button" class="btn btn-secondary btn-sm">Nhập vào dự án</button>
+          </div>
+        </div>
+      </details>
+
+      <div id="agFeedback" class="scene-notice" hidden></div>
     </div>
   </dialog>
 

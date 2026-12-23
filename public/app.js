@@ -14,6 +14,8 @@ const state = {
   updaterStatus: null,
   saveTimer: null,
   modalVideoCtx: null,
+  lastKnownProjectsSnap: {},
+  externalSyncTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -1758,6 +1760,123 @@ async function refreshAccounts() {
   });
 }
 
+// ---- Antigravity AI Director Bridge & Live External Auto-Sync ----
+function buildAntigravityPromptText() {
+  const name = ($('projectNameInput')?.value || state.project?.name || '').trim();
+  const lang = $('scriptLanguageSelect')?.value || state.project?.settings?.language || 'vi';
+  const dur = Number(getSegmentedValue('segDuration')) || state.project?.settings?.clipDurationSec || 8;
+  const aspect = getSegmentedValue('segAspectRatio') || state.project?.settings?.aspectRatio || '16:9';
+  const script = ($('scriptTextarea')?.value || state.project?.scriptText || '').trim();
+  const projNote = state.project?.id ? `Cập nhật vào dự án "${name}" (projectId: ${state.project.id})` : 'Tạo dự án mới';
+  const body = script || '[Dán ý tưởng hoặc kịch bản của bạn vào đây]';
+  return `Hãy dùng skill comic-story-director và MCP comic-story-studio để tự động phân bố khung cảnh, hoạt cảnh, sound effect (SFX-only không tiếng nhân vật nói) và chọn giọng kể phù hợp nhất cho kịch bản dưới đây.\n- Mục tiêu: ${projNote}\n- Ngôn ngữ ưu tiên: ${lang} | Thời lượng mỗi cảnh: ${dur}s | Tỉ lệ: ${aspect} | Xuất 1080p\n- Sau khi chia xong, đẩy thẳng vào app Comic Story Veo 3 Studio giúp tôi!\n\nKịch bản:\n${body}`;
+}
+
+async function refreshAntigravityStatus({ silent = false } = {}) {
+  try {
+    const st = await api('/api/antigravity/status');
+    const dot = $('agDot');
+    const headline = $('agStatusHeadline');
+    const detail = $('agStatusDetail');
+    if (dot) dot.className = `dot ${st.connected ? 'ok' : 'err'}`;
+    if ($('agPillText')) $('agPillText').textContent = st.connected ? '✨ Antigravity: Đã nối' : '✨ Nối Antigravity';
+    if (headline) {
+      headline.textContent = st.connected
+        ? '✓ Đã kết nối sẵn với Antigravity (MCP + Skill)'
+        : 'Chưa hoàn tất cài đặt cầu nối Antigravity';
+    }
+    if (detail) {
+      detail.textContent = st.connected
+        ? `MCP: ${st.mcpConfigPath} · Dữ liệu: ${st.dataDir}`
+        : `Thiếu: ${!st.mcpConfigured ? 'MCP config ' : ''}${!st.skillInstalled ? 'Skill SKILL.md' : ''}`.trim();
+    }
+    return st;
+  } catch (err) {
+    if (!silent && $('agStatusHeadline')) $('agStatusHeadline').textContent = `Không kiểm tra được: ${err.message}`;
+    return null;
+  }
+}
+
+function recordProjectsSnapshot(projectsList) {
+  const snap = {};
+  for (const p of projectsList || []) {
+    snap[p.id] = p.updatedAt || '';
+  }
+  state.lastKnownProjectsSnap = snap;
+}
+
+async function pollExternalProjectSync({ manual = false } = {}) {
+  if (!manual) {
+    const activeTag = document.activeElement?.tagName;
+    const isTyping = activeTag === 'TEXTAREA' || activeTag === 'INPUT';
+    if (document.hidden || state.saveTimer || state.queue?.running || state.activeJobId || isTyping) {
+      return;
+    }
+  }
+  try {
+    const data = await api('/api/projects');
+    const list = data.projects || [];
+    const prevSnap = state.lastKnownProjectsSnap || {};
+    const hadPrev = Object.keys(prevSnap).length > 0;
+
+    let newestCreated = null;
+    let activeUpdated = false;
+    for (const p of list) {
+      if (hadPrev && prevSnap[p.id] === undefined) {
+        if (!newestCreated || String(p.updatedAt || '') > String(newestCreated.updatedAt || '')) {
+          newestCreated = p;
+        }
+      } else if (state.project && p.id === state.project.id && prevSnap[p.id] && p.updatedAt !== prevSnap[p.id]) {
+        activeUpdated = true;
+      }
+    }
+
+    recordProjectsSnapshot(list);
+
+    if (newestCreated || activeUpdated || manual) {
+      state.projects = list;
+      const sel = $('projectSelect');
+      if (sel) {
+        sel.innerHTML = '';
+        for (const p of list) {
+          const opt = document.createElement('option');
+          opt.value = p.id;
+          opt.textContent = p.name;
+          sel.appendChild(opt);
+        }
+      }
+      if (newestCreated) {
+        if (sel) sel.value = newestCreated.id;
+        await openProject(newestCreated.id);
+        switchTab('storyboard');
+        showToast(`✨ Antigravity AI vừa tạo dự án "${newestCreated.name}" (${newestCreated.sceneCount || 0} cảnh)!`, 'ok', 6000);
+      } else if (activeUpdated && state.project) {
+        if (sel) sel.value = state.project.id;
+        await openProject(state.project.id);
+        showToast(`✨ Antigravity AI vừa cập nhật "${state.project.name}"!`, 'ok', 4800);
+      } else if (manual && state.project) {
+        if (sel) sel.value = state.project.id;
+        await openProject(state.project.id);
+        showToast('Đã đồng bộ lại dữ liệu dự án mới nhất.', 'ok', 3000);
+      }
+    }
+  } catch {
+    // silent polling
+  }
+}
+
+function startExternalSyncPolling() {
+  clearInterval(state.externalSyncTimer);
+  state.externalSyncTimer = setInterval(() => pollExternalProjectSync({ manual: false }), 4000);
+}
+
+async function openAntigravityModal() {
+  if ($('agPromptTemplate')) $('agPromptTemplate').value = buildAntigravityPromptText();
+  if ($('agFeedback')) $('agFeedback').hidden = true;
+  $('antigravityDialog').showModal();
+  await refreshAntigravityStatus({ silent: false });
+}
+
 // ---- Boot ----
 async function init() {
   setupDialogs();
@@ -1826,6 +1945,80 @@ async function init() {
     $('updaterDialog').showModal();
     await checkUpdates({ silent: false });
   };
+  if ($('btnOpenAntigravity')) $('btnOpenAntigravity').onclick = openAntigravityModal;
+  if ($('btnOpenAntigravityFromScript')) $('btnOpenAntigravityFromScript').onclick = openAntigravityModal;
+  if ($('btnInstallAntigravityBridge')) {
+    $('btnInstallAntigravityBridge').onclick = async () => {
+      const btn = $('btnInstallAntigravityBridge');
+      const fb = $('agFeedback');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/antigravity/install-bridge', { method: 'POST' });
+        await refreshAntigravityStatus({ silent: false });
+        if (fb) {
+          fb.hidden = false;
+          fb.textContent = res.connected
+            ? '✓ Đã kết nối xong! Bạn có thể khởi động lại/mở lại Antigravity (nếu chưa hiện MCP) rồi gửi kịch bản trực tiếp trong khung chat.'
+            : 'Đã ghi cấu hình nhưng còn thiếu thành phần. Kiểm tra lại đường dẫn.';
+        }
+        showToast('Đã cài đặt cầu nối Antigravity AI (MCP + Skill)!', 'ok', 5000);
+      } catch (err) {
+        if (fb) {
+          fb.hidden = false;
+          fb.textContent = `⚠ ${err.message}`;
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+  if ($('btnCopyAgPrompt')) {
+    $('btnCopyAgPrompt').onclick = async () => {
+      const text = $('agPromptTemplate')?.value || buildAntigravityPromptText();
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('Đã copy lệnh! Dán vào khung chat Antigravity để AI tự phân cảnh & chọn giọng kể.', 'ok', 4500);
+      } catch {
+        $('agPromptTemplate')?.select();
+        document.execCommand('copy');
+        showToast('Đã chọn & copy lệnh gửi sang Antigravity.', 'ok', 4000);
+      }
+    };
+  }
+  if ($('btnSyncFromAntigravity')) {
+    $('btnSyncFromAntigravity').onclick = () => pollExternalProjectSync({ manual: true });
+  }
+  if ($('btnImportAgJson')) {
+    $('btnImportAgJson').onclick = async () => {
+      const raw = ($('agJsonImportInput')?.value || '').trim();
+      const fb = $('agFeedback');
+      if (!raw) {
+        if (fb) {
+          fb.hidden = false;
+          fb.textContent = '⚠ Hãy dán JSON phân cảnh từ Antigravity vào ô trên.';
+        }
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed.projectId && state.project?.id) {
+          const mergeExisting = confirm(`Nhập vào dự án hiện tại "${state.project.name}"?\n(Bấm Hủy để tạo dự án mới)`);
+          if (mergeExisting) parsed.projectId = state.project.id;
+        }
+        const res = await api('/api/ai-director/import', { method: 'POST', body: JSON.stringify(parsed) });
+        await loadProjects({ selectId: res.project.id });
+        recordProjectsSnapshot(state.projects);
+        $('antigravityDialog').close();
+        switchTab('storyboard');
+        showToast(`✨ Đã nhập ${res.sceneCount} cảnh kèm giọng ${res.chosenVoice?.name || ''}!`, 'ok', 5200);
+      } catch (err) {
+        if (fb) {
+          fb.hidden = false;
+          fb.textContent = `⚠ Lỗi JSON / Nhập dự án: ${err.message}`;
+        }
+      }
+    };
+  }
   $('btnCheckUpdateAgain').onclick = () => checkUpdates({ silent: false });
   $('btnApplyUpdate').onclick = applyUpdateNow;
 
@@ -2134,6 +2327,9 @@ async function init() {
 
     await refreshAccounts();
     await loadProjects();
+    recordProjectsSnapshot(state.projects);
+    startExternalSyncPolling();
+    refreshAntigravityStatus({ silent: true });
     // Silent background update check
     checkUpdates({ silent: true });
   } catch (err) {

@@ -538,6 +538,30 @@ label { display: block; font-size: 12px; font-weight: 500; color: var(--muted); 
   background: linear-gradient(90deg, var(--accent), var(--primary));
   transition: width 0.3s ease;
 }
+.storyboard-queue-row.verification-halt-box {
+  margin-top: 2px;
+  padding: 10px 12px;
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  border-radius: var(--radius-sm);
+  background: rgba(127, 29, 29, 0.28);
+  gap: 8px;
+}
+.verification-halt-title {
+  color: #fecaca;
+  font-size: 13px;
+  font-weight: 700;
+}
+.verification-halt-desc {
+  color: #e2e8f0;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.verification-halt-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
 
 .empty-state {
   text-align: center;

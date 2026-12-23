@@ -7,8 +7,9 @@ const state = {
   activeTab: 'script',
   activeJobId: null,
   jobTimer: null,
-  queue: { running: false, concurrency: 3, inFlightVideoCount: 0, projectMutationSeq: 0, activeCount: 0, items: [], activeItems: [], byScene: {}, progress: 0, message: '' },
+  queue: { running: false, concurrency: 3, inFlightVideoCount: 0, projectMutationSeq: 0, activeCount: 0, items: [], activeItems: [], byScene: {}, progress: 0, message: '', haltedAlert: null },
   queueTimer: null,
+  lastShownHaltAt: null,
   galleryDirty: true,
   lastProjectMutationSeq: -1,
   updaterStatus: null,
@@ -525,7 +526,44 @@ function updateBatchBarUI() {
   if (stopBtn) stopBtn.hidden = !q.running;
 
   if (queueRow) {
-    if (!q.running) {
+    const halt = !q.running && q.haltedAlert?.code === 'verification_required' ? q.haltedAlert : null;
+    queueRow.classList.toggle('verification-halt-box', Boolean(halt));
+    if (halt) {
+      queueRow.hidden = false;
+      const sceneLabel = halt.sceneOrder ? `Cảnh ${escapeHtml(halt.sceneOrder)}` : 'cảnh hiện tại';
+      const resumeBtnText =
+        pendingCount > 0 ? `🚀 Render 1 Thể ${pendingCount} Cảnh Chưa Xong` : '🚀 Render 1 Thể';
+      queueRow.innerHTML = `
+        <div class="verification-halt-title">⚠ Đã dừng hàng chờ &amp; đóng Chrome tại ${sceneLabel}: ${escapeHtml(halt.reason)}</div>
+        <div class="verification-halt-desc">Tool đã dừng toàn bộ các cảnh còn lại và đóng cửa sổ Chrome chạy ngầm. Hãy tự mở Chrome để kiểm tra / xác minh trực tiếp, sau đó tự bấm nút <strong>"${escapeHtml(resumeBtnText)}"</strong> phía trên để chạy tiếp các cảnh chưa xong.</div>
+        <div class="verification-halt-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-open-verify-chrome="${escapeHtml(halt.accountId || '')}">🌐 Mở Chrome kiểm tra xác minh</button>
+        </div>`;
+      const openBtn = queueRow.querySelector('[data-open-verify-chrome]');
+      if (openBtn) {
+        openBtn.onclick = async () => {
+          const targetAccId =
+            openBtn.dataset.openVerifyChrome ||
+            state.project?.settings?.accountId ||
+            state.accounts?.find((a) => a.active)?.id ||
+            '';
+          if (!targetAccId) {
+            await refreshAccounts();
+            $('accountDialog')?.showModal();
+            return;
+          }
+          openBtn.disabled = true;
+          try {
+            const res = await api(`/api/accounts/${encodeURIComponent(targetAccId)}/open-login`, { method: 'POST' });
+            showToast(res.message || 'Đã mở Chrome để bạn kiểm tra xác minh trực tiếp.', 'info', 6000);
+          } catch (err) {
+            showToast(err.message, 'error', 6000);
+          } finally {
+            openBtn.disabled = false;
+          }
+        };
+      }
+    } else if (!q.running) {
       queueRow.hidden = true;
       queueRow.innerHTML = '';
     } else {
@@ -1518,7 +1556,16 @@ async function pollQueue() {
       syncScenesDOM();
     }
 
-    if (state.queue.doneCount > prevDone && !state.queue.running && wasRunning) {
+    const halt = state.queue?.haltedAlert;
+    if (halt?.code === 'verification_required' && halt.at && halt.at !== state.lastShownHaltAt) {
+      state.lastShownHaltAt = halt.at;
+      const sceneLabel = halt.sceneOrder ? `tại Cảnh ${halt.sceneOrder}` : '';
+      showToast(
+        `Đã dừng hàng chờ & đóng Chrome ${sceneLabel}: ${halt.reason}`.trim(),
+        'error',
+        9000,
+      );
+    } else if (state.queue.doneCount > prevDone && !state.queue.running && wasRunning) {
       showToast('Hàng chờ render đã hoàn tất!', 'ok', 5000);
     } else if (state.queue.failedCount > prevFailed) {
       const latestFail = (state.queue.items || []).filter((t) => t.status === 'failed').at(-1);

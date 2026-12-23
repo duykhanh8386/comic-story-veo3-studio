@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { acquirePersistentVeo3Session, updateAccountStatus } from '../browser/veo3-browser.mjs';
+import {
+  acquirePersistentVeo3Session,
+  closeAccountBrowser,
+  closeAllBrowsers,
+  updateAccountStatus,
+} from '../browser/veo3-browser.mjs';
 import {
   ensureFlowTabAndProject,
   generateKeyframesForScene,
@@ -14,6 +19,13 @@ const SUBMIT_BREATHER_MS = 1500;
 const MAX_HISTORY_ITEMS = 60;
 
 const ACTIVE_STATUSES = new Set(['queued', 'submitting', 'rendering_video']);
+
+export function isVerificationRequiredError(err) {
+  if (!err) return false;
+  if (err?.code === 'verification_required') return true;
+  const text = `${err?.message || ''} ${err?.responseBody || ''}`;
+  return /PUBLIC_ERROR_UNUSUAL_ACTIVITY|yêu cầu xác minh trong cửa sổ Chrome|recaptcha|verify you are human/i.test(text);
+}
 
 function sceneHasValidVideos(scene) {
   return (
@@ -104,6 +116,8 @@ export function createRenderQueue({ resolveReferenceItems }) {
   let globalNotice = '';
   let lastProgress = 0;
   let currentBatchId = 0;
+  let haltedAlert = null;
+  let haltingPromise = null;
 
   function setConcurrency(n) {
     const parsed = Number(n);
@@ -233,6 +247,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
       currentSceneOrder,
       progress: overallProgress,
       message: activeHeadline,
+      haltedAlert,
       items: tasks.map((t) => ({
         ...publicTask(t),
         queuePosition: t.status === 'queued' ? queued.findIndex((q) => q.id === t.id) + 1 : null,
@@ -274,6 +289,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
     if (!tasks.some((t) => ACTIVE_STATUSES.has(t.status))) {
       currentBatchId += 1;
     }
+    haltedAlert = null;
 
     const added = [];
     const skipped = [];
@@ -379,6 +395,79 @@ export function createRenderQueue({ resolveReferenceItems }) {
     sessionFlowProjectId = null;
     sessionPage = null;
     await w.release().catch(() => {});
+  }
+
+  async function haltForVerification({ reason, sceneOrder = null, accountId = '', projectId = '', triggerTask = null }) {
+    if (haltingPromise) return haltingPromise;
+    if (
+      haltedAlert?.code === 'verification_required' &&
+      !tasks.some((t) => ACTIVE_STATUSES.has(t.status)) &&
+      !sessionWorker
+    ) {
+      return haltedAlert;
+    }
+
+    haltingPromise = (async () => {
+      const cleanReason =
+        String(reason || '').trim() ||
+        'Google Flow yêu cầu xác minh trong cửa sổ Chrome. Hãy mở Chrome kiểm tra trực tiếp.';
+
+      let targetAccountId = String(accountId || sessionAccountId || '').trim();
+      if (!targetAccountId && projectId) {
+        try {
+          targetAccountId = String(getProject(projectId)?.settings?.accountId || '').trim();
+        } catch {
+          // ignore if project missing
+        }
+      }
+
+      for (const rem of tasks) {
+        if (rem.id === triggerTask?.id) continue;
+        if (!ACTIVE_STATUSES.has(rem.status)) continue;
+        rem._controller.abort();
+        setTaskState(rem, {
+          status: 'cancelled',
+          phase: 'cancelled',
+          error: null,
+          message: `Cảnh ${rem.sceneOrder}: Đã dừng do Google Flow yêu cầu xác minh.`,
+        });
+        try {
+          mutateProject(rem.projectId, (proj) => {
+            const s = proj.scenes.find((x) => x.id === rem.sceneId);
+            if (s && (s.status === 'generating_image' || s.status === 'generating_video')) {
+              s.status = s.videos?.length ? 'video_ready' : s.keyframeImages?.length ? 'image_ready' : 'draft';
+            }
+          });
+        } catch {
+          // ignore if project missing
+        }
+      }
+
+      await releaseSession();
+      const closedSpecific = targetAccountId
+        ? await closeAccountBrowser(targetAccountId).catch(() => false)
+        : false;
+      if (!closedSpecific) {
+        await closeAllBrowsers().catch(() => {});
+      }
+
+      haltedAlert = {
+        code: 'verification_required',
+        reason: cleanReason,
+        sceneOrder: sceneOrder || null,
+        accountId: targetAccountId,
+        chromeClosed: true,
+        at: new Date().toISOString(),
+      };
+      globalNotice = `⚠ Đã dừng hàng chờ & đóng Chrome tại Cảnh ${sceneOrder || '?'} do Google Flow yêu cầu xác minh. Hãy tự mở Chrome kiểm tra, sau đó tự bấm nút "🚀 Render 1 Thể" để chạy tiếp các cảnh còn lại.`;
+      return haltedAlert;
+    })();
+
+    try {
+      return await haltingPromise;
+    } finally {
+      haltingPromise = null;
+    }
   }
 
   async function ensureSessionForProject(project, signal, onProgress) {
@@ -564,8 +653,15 @@ export function createRenderQueue({ resolveReferenceItems }) {
           message: `Cảnh ${liveScene.order}: Hoàn tất ${downloadedSoFar || totalClips} video ngắn MP4!`,
         });
       } catch (err) {
-        if (err?.name === 'AbortError' || task.status === 'cancelled') {
-          setTaskState(task, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${liveScene.order}: Đã hủy.` });
+        if (
+          err?.name === 'AbortError' ||
+          task.status === 'cancelled' ||
+          haltingPromise ||
+          haltedAlert?.code === 'verification_required'
+        ) {
+          if (task.status !== 'failed') {
+            setTaskState(task, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${liveScene.order}: Đã dừng.` });
+          }
           return;
         }
         mutateProject(task.projectId, (proj) => {
@@ -581,6 +677,15 @@ export function createRenderQueue({ resolveReferenceItems }) {
           error: err.message,
           message: `Lỗi video Cảnh ${liveScene.order}: ${err.message}`,
         });
+        if (isVerificationRequiredError(err)) {
+          await haltForVerification({
+            reason: err.message,
+            sceneOrder: liveScene.order,
+            accountId: sessionAccountId,
+            projectId: task.projectId,
+            triggerTask: task,
+          });
+        }
       } finally {
         stopProgressTicker(task.id);
         inFlightPolls.delete(task.id);
@@ -780,8 +885,15 @@ export function createRenderQueue({ resolveReferenceItems }) {
           try {
             await processTask(next);
           } catch (err) {
-            if (err?.name === 'AbortError' || next.status === 'cancelled') {
+            if (
+              err?.name === 'AbortError' ||
+              next.status === 'cancelled' ||
+              (haltingPromise && !isVerificationRequiredError(err))
+            ) {
               setTaskState(next, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${next.sceneOrder}: Đã hủy.` });
+            } else if (haltedAlert?.code === 'verification_required' && !isVerificationRequiredError(err)) {
+              setTaskState(next, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${next.sceneOrder}: Đã dừng do Google Flow yêu cầu xác minh.` });
+              break;
             } else {
               mutateProject(next.projectId, (proj) => {
                 const s = proj.scenes.find((x) => x.id === next.sceneId);
@@ -796,6 +908,16 @@ export function createRenderQueue({ resolveReferenceItems }) {
                 error: err.message,
                 message: `Lỗi Cảnh ${next.sceneOrder}: ${err.message}`,
               });
+              if (isVerificationRequiredError(err)) {
+                await haltForVerification({
+                  reason: err.message,
+                  sceneOrder: next.sceneOrder,
+                  accountId: sessionAccountId,
+                  projectId: next.projectId,
+                  triggerTask: next,
+                });
+                break;
+              }
               if (err?.code === 'need_login') {
                 for (const rem of tasks) {
                   if (rem.status === 'queued') {

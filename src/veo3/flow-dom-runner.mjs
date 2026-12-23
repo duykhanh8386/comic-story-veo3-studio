@@ -1430,6 +1430,23 @@ export async function generateKeyframesForScene({
   return { images, notice };
 }
 
+export function buildSilentFallbackVideoPrompt(originalPrompt) {
+  let clean = String(originalPrompt || '').trim();
+  clean = clean.replace(/\bAUDIO\s+TRACK\b[\s\S]*$/i, '').trim();
+  clean = clean
+    .replace(/\b(furiously|angrily|violently|aggressively)\b/gi, 'tensely')
+    .replace(/\b(screaming|shouting|yelling|roaring|barking|snarling)\b/gi, 'glaring silently')
+    .replace(/\b(slamming|pounding|thudding|banging|smashing|crashing)\b/gi, 'pressing firmly')
+    .replace(/\b(gunshots?|gunfire|explosions?|exploding|bombing|blasts?)\b/gi, 'dramatic comic flash')
+    .replace(/\b(sirens?|alarms?)\b/gi, 'flashing indicator lights')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) {
+    clean = 'Subtle calm camera movement across the hand-drawn comic storytelling frame, zero text.';
+  }
+  return `${clean} Completely silent video clip: muted audio, no sound effects, no voices, no speech, no music, smooth calm camera motion.`;
+}
+
 export async function submitVideoForScene({
   page,
   flowProjectId,
@@ -1440,6 +1457,7 @@ export async function submitVideoForScene({
   signal,
   onProgress,
   hasBackgroundPolls = false,
+  videoPromptOverride = '',
 }) {
   const durationSec = [4, 6, 8].includes(Number(settings.clipDurationSec)) ? Number(settings.clipDurationSec) : 8;
   const outputCount = Math.min(4, Math.max(1, Number(settings.videoOutputCount) || 4));
@@ -1483,7 +1501,8 @@ export async function submitVideoForScene({
   }
 
   onProgress?.({ step: 'typing', message: `Cảnh ${scene.order}: Đang tự động nhập prompt video ngắn Veo 3...` });
-  await typePromptIntoEditor(page, scene.videoPrompt, signal);
+  const effectivePrompt = String(videoPromptOverride || scene.videoPrompt || '').trim();
+  await typePromptIntoEditor(page, effectivePrompt, signal);
   const submitBtn = await waitForVisibleSelector(page, `${FLOW_SUBMIT_BTN}:not([disabled])`, 15_000);
   onProgress?.({ step: 'submitting', message: `Cảnh ${scene.order}: Đang gửi lệnh tạo ${outputCount} video (${cfg.selectedVideoModelLabel})...` });
 
@@ -1515,17 +1534,37 @@ export async function submitVideoForScene({
         );
       } catch (err2) {
         if (err2 instanceof FlowRpcError) {
+          const reason2 = extractErrorReason(err2.responseBody).toUpperCase();
           throw Object.assign(
             new Error(formatFlowError(err2.status, err2.responseBody, cfg.selectedVideoModelLabel, true)),
-            { code: isAuthExpiredError(err2.status, err2.responseBody) ? 'need_login' : isQuotaError(err2.status, err2.responseBody) ? 'quota' : 'flow_error' },
+            {
+              code: reason2 === 'PUBLIC_ERROR_AUDIO_FILTERED'
+                ? 'audio_filtered'
+                : isAuthExpiredError(err2.status, err2.responseBody)
+                  ? 'need_login'
+                  : isQuotaError(err2.status, err2.responseBody)
+                    ? 'quota'
+                    : 'flow_error',
+              failureReason: reason2 || '',
+            },
           );
         }
         throw err2;
       }
     } else if (err instanceof FlowRpcError) {
+      const reason = extractErrorReason(err.responseBody).toUpperCase();
       throw Object.assign(
         new Error(formatFlowError(err.status, err.responseBody, cfg.selectedVideoModelLabel, true)),
-        { code: isAuthExpiredError(err.status, err.responseBody) ? 'need_login' : isQuotaError(err.status, err.responseBody) ? 'quota' : 'flow_error' },
+        {
+          code: reason === 'PUBLIC_ERROR_AUDIO_FILTERED'
+            ? 'audio_filtered'
+            : isAuthExpiredError(err.status, err.responseBody)
+              ? 'need_login'
+              : isQuotaError(err.status, err.responseBody)
+                ? 'quota'
+                : 'flow_error',
+          failureReason: reason || '',
+        },
       );
     } else {
       throw err;
@@ -1585,6 +1624,63 @@ export async function pollVideoGenerationsForScene({
       try {
         const status = await checkFlowVideoStatus({ page, projectId: item.projectId, mediaId: item.mediaId, signal });
         if (status.state === 'failed') {
+          item.failureReason = status.failureReason || '';
+          if (status.failureReason === 'PUBLIC_ERROR_AUDIO_FILTERED') {
+            // Best-effort check: sometimes Google Flow still exposes a playable video URL without blocked audio
+            const targetProjectId = status.projectId || item.projectId;
+            const targetMediaId = status.mediaId || item.mediaId;
+            let rescuedBuf = null;
+            let rescuedDetail = null;
+            try {
+              rescuedDetail = await fetchFlowAssetDetail({
+                page,
+                projectId: targetProjectId,
+                mediaId: targetMediaId,
+                signal,
+                isVideo: true,
+              });
+              const rescuedUrls = [...new Set([
+                rescuedDetail?.videoUrl,
+                ...(rescuedDetail?.candidateVideoUrls || []),
+                rescuedDetail?.redirectVideoUrl,
+              ].filter(Boolean))];
+              for (const url of rescuedUrls) {
+                try {
+                  rescuedBuf = await downloadMediaBufferFromFlowPage(page, url, signal, { minBytes: 4096 });
+                  break;
+                } catch (dlErr) {
+                  if (dlErr?.name === 'AbortError') throw dlErr;
+                }
+              }
+            } catch (rescueErr) {
+              if (rescueErr?.name === 'AbortError') throw rescueErr;
+            }
+            if (rescuedBuf) {
+              const filename = `scene_${scene.order}_v${item.variantIndex}_${Date.now()}_${crypto.randomUUID().slice(0, 4)}.mp4`;
+              const destPath = path.join(outputDir, filename);
+              writeBufferAtomically(destPath, rescuedBuf);
+              const info = await probeMedia(destPath, signal).catch(() => ({ duration: durationSec, width: 0, height: 0 }));
+              const record = {
+                id: `vid_${crypto.randomUUID().slice(0, 8)}`,
+                filename,
+                filePath: destPath,
+                mediaId: rescuedDetail?.mediaId || targetMediaId,
+                flowProjectId: rescuedDetail?.projectId || targetProjectId,
+                variantIndex: item.variantIndex,
+                modelLabel: selectedVideoModelLabel,
+                durationSec: Math.round((info.duration || durationSec) * 100) / 100,
+                width: info.width || 0,
+                height: info.height || 0,
+                size: rescuedBuf.length,
+                silentFallback: true,
+                createdAt: new Date().toISOString(),
+              };
+              item.done = true;
+              completed.push(record);
+              await onVideoReady?.(record);
+              continue;
+            }
+          }
           item.failed = true;
           item.error = status.failureReason
             ? formatFlowError(400, JSON.stringify({ error: { details: [{ reason: status.failureReason }] } }), selectedVideoModelLabel, true)
@@ -1663,7 +1759,13 @@ export async function pollVideoGenerationsForScene({
   }
 
   if (completed.length === 0) {
-    throw new Error(pending.find((p) => p.error)?.error || 'Hết thời gian chờ Google Flow render video ngắn.');
+    const errMsg = pending.find((p) => p.error)?.error || 'Hết thời gian chờ Google Flow render video ngắn.';
+    const err = new Error(errMsg);
+    if (pending.some((p) => p.failureReason === 'PUBLIC_ERROR_AUDIO_FILTERED')) {
+      err.code = 'audio_filtered';
+      err.failureReason = 'PUBLIC_ERROR_AUDIO_FILTERED';
+    }
+    throw err;
   }
   return { videos: completed };
 }

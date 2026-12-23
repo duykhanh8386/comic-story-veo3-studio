@@ -144,6 +144,13 @@ export function isQuotaError(status, responseBody) {
   );
 }
 
+export function isAudioFilteredError(err) {
+  if (!err) return false;
+  if (err?.code === 'audio_filtered' || err?.failureReason === 'PUBLIC_ERROR_AUDIO_FILTERED') return true;
+  const text = `${err?.message || ''} ${err?.responseBody || ''}`;
+  return /PUBLIC_ERROR_AUDIO_FILTERED/i.test(text);
+}
+
 export function formatFlowError(status, responseBody, modelLabel = '', isVideo = false) {
   const reason = extractErrorReason(responseBody).toUpperCase();
   if (reason === 'PUBLIC_ERROR_PROMINENT_PEOPLE_FILTER_FAILED') {
@@ -163,6 +170,9 @@ export function formatFlowError(status, responseBody, modelLabel = '', isVideo =
   }
   if (reason === 'PUBLIC_ERROR_UNUSUAL_ACTIVITY') {
     return 'Google Flow yêu cầu xác minh trong cửa sổ Chrome. Hãy mở Chrome kiểm tra trực tiếp.';
+  }
+  if (reason === 'PUBLIC_ERROR_AUDIO_FILTERED') {
+    return 'Google Veo 3 chặn âm thanh tự sinh của cảnh này (PUBLIC_ERROR_AUDIO_FILTERED).';
   }
   if (isAuthExpiredError(status, responseBody)) {
     return 'Phiên đăng nhập Google Flow đã hết hạn. Vui lòng đăng nhập lại.';

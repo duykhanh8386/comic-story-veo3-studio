@@ -7,11 +7,13 @@ import {
   updateAccountStatus,
 } from '../browser/veo3-browser.mjs';
 import {
+  buildSilentFallbackVideoPrompt,
   ensureFlowTabAndProject,
   generateKeyframesForScene,
   pollVideoGenerationsForScene,
   submitVideoForScene,
 } from '../veo3/flow-dom-runner.mjs';
+import { isAudioFilteredError } from '../veo3/flow-rpc.mjs';
 import { getProject, getProjectPaths, updateProject } from './story-store.mjs';
 
 const DEFAULT_MAX_CONCURRENT_SCENES = 3;
@@ -320,6 +322,8 @@ export function createRenderQueue({ resolveReferenceItems }) {
         sceneOrder: scene.order,
         mode: validMode,
         reuseExistingKeyframes: Boolean(onlyPending && validMode === 'one_shot'),
+        audioFallbackTried: false,
+        videoPromptOverride: '',
         status: 'queued',
         phase: 'queued',
         stepStage: 1,
@@ -395,6 +399,35 @@ export function createRenderQueue({ resolveReferenceItems }) {
     sessionFlowProjectId = null;
     sessionPage = null;
     await w.release().catch(() => {});
+  }
+
+  function requeueForSilentVideoFallback(task, sceneOrder, originalVideoPrompt) {
+    task.audioFallbackTried = true;
+    task.mode = 'videos';
+    task.videoPromptOverride = buildSilentFallbackVideoPrompt(originalVideoPrompt);
+    task._controller = new AbortController();
+    setTaskState(task, {
+      status: 'queued',
+      phase: 'video_prepare',
+      stepStage: 2,
+      progress: 12,
+      finishedAt: null,
+      error: null,
+      message: `Cảnh ${sceneOrder}: Veo 3 lọc âm thanh (PUBLIC_ERROR_AUDIO_FILTERED) → Tự động tạo lại bản video không âm thanh...`,
+    });
+    try {
+      mutateProject(task.projectId, (proj) => {
+        const s = proj.scenes.find((x) => x.id === task.sceneId);
+        if (s) {
+          s.status = s.videos?.length ? 'video_ready' : s.keyframeImages?.length ? 'image_ready' : 'draft';
+          s.lastError = null;
+          s.notice = 'Veo 3 lọc âm thanh gốc (PUBLIC_ERROR_AUDIO_FILTERED) — Đang tự động tạo lại video không âm thanh.';
+        }
+      });
+    } catch {
+      // ignore if project deleted
+    }
+    queueMicrotask(() => ensureLoop());
   }
 
   async function haltForVerification({ reason, sceneOrder = null, accountId = '', projectId = '', triggerTask = null }) {
@@ -641,7 +674,11 @@ export function createRenderQueue({ resolveReferenceItems }) {
           const s = proj.scenes.find((x) => x.id === liveScene.id);
           if (!s) return;
           s.status = 'video_ready';
-          if (submitted.notice) s.notice = submitted.notice;
+          if (task.audioFallbackTried) {
+            s.notice = 'Đã tự động tạo video không âm thanh do Veo 3 lọc âm thanh gốc (PUBLIC_ERROR_AUDIO_FILTERED).';
+          } else if (submitted.notice) {
+            s.notice = submitted.notice;
+          }
         });
         setTaskState(task, {
           status: 'done',
@@ -662,6 +699,16 @@ export function createRenderQueue({ resolveReferenceItems }) {
           if (task.status !== 'failed') {
             setTaskState(task, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${liveScene.order}: Đã dừng.` });
           }
+          return;
+        }
+        if (
+          isAudioFilteredError(err) &&
+          !task.audioFallbackTried &&
+          task.status !== 'cancelled' &&
+          !haltingPromise &&
+          haltedAlert?.code !== 'verification_required'
+        ) {
+          requeueForSilentVideoFallback(task, liveScene.order, liveScene.videoPrompt);
           return;
         }
         mutateProject(task.projectId, (proj) => {
@@ -825,6 +872,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
         settings: submitProj.settings,
         signal,
         hasBackgroundPolls: inFlightPolls.size > 0,
+        videoPromptOverride: task.videoPromptOverride || '',
         onProgress: ({ step, message }) => {
           const mapped = mapVideoSubmitStepToProgress(step, ranStage1);
           setTaskState(task, {
@@ -894,6 +942,15 @@ export function createRenderQueue({ resolveReferenceItems }) {
             } else if (haltedAlert?.code === 'verification_required' && !isVerificationRequiredError(err)) {
               setTaskState(next, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${next.sceneOrder}: Đã dừng do Google Flow yêu cầu xác minh.` });
               break;
+            } else if (isAudioFilteredError(err) && !next.audioFallbackTried && next.status !== 'cancelled') {
+              let origPrompt = '';
+              try {
+                origPrompt = getProject(next.projectId)?.scenes?.find((x) => x.id === next.sceneId)?.videoPrompt || '';
+              } catch {
+                // ignore
+              }
+              requeueForSilentVideoFallback(next, next.sceneOrder, origPrompt);
+              continue;
             } else {
               mutateProject(next.projectId, (proj) => {
                 const s = proj.scenes.find((x) => x.id === next.sceneId);

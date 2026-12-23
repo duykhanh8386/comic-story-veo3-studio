@@ -258,6 +258,30 @@ export function openAgyLoginTerminal() {
   return { ok: true, binPath };
 }
 
+function parseAgyEnvelope(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+  const tryParse = (str) => {
+    try {
+      const parsed = JSON.parse(str);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = tryParse(text);
+  if (direct) return direct;
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (line.startsWith('{') && line.endsWith('}')) {
+      const parsed = tryParse(line);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
 export function extractJsonObjectFromText(rawText) {
   const text = String(rawText || '').trim();
   if (!text) return null;
@@ -274,13 +298,26 @@ export function extractJsonObjectFromText(rawText) {
   let parsed = tryParse(text);
   if (parsed && typeof parsed === 'object') {
     if (Array.isArray(parsed.scenes)) return parsed;
-    for (const key of ['response', 'result', 'output_text', 'text', 'content']) {
+    for (const key of ['structured_output', 'response', 'result', 'output_text', 'text', 'content']) {
       const inner = parsed[key];
       if (typeof inner === 'string') {
         const nested = extractJsonObjectFromText(inner);
         if (nested && Array.isArray(nested.scenes)) return nested;
       } else if (inner && typeof inner === 'object' && Array.isArray(inner.scenes)) {
         return inner;
+      }
+    }
+  } else {
+    // Handle multi-line stdout where warnings/logs precede or follow a JSON envelope line
+    const lines = text.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (line.startsWith('{') && line.endsWith('}')) {
+        const lineParsed = tryParse(line);
+        if (lineParsed && typeof lineParsed === 'object') {
+          const nested = extractJsonObjectFromText(line);
+          if (nested && Array.isArray(nested.scenes)) return nested;
+        }
       }
     }
   }
@@ -334,6 +371,7 @@ export function buildDirectorSystemInstruction() {
     '6. Keep ALL characters and Mascot Mori SILENT with mouths closed in imagePrompt and videoPrompt. NEVER mention microphones, megaphones, open mouths, talking, whispering, red sirens, or shockwaves. Only depict a phone when the script genuinely mentions a phone/call.',
     '7. Provide a concrete non-vocal English sfxPrompt for every scene (e.g. "soft dossier page flip, subtle room ambience"). Every videoPrompt must include: "AUDIO TRACK (FOLEY SOUND EFFECTS ONLY — MUTE ALL VOICES): Generate ONLY clean non-vocal sound effects (<sfxPrompt>). STRICTLY NO human speech, NO character voices, NO dialogue, NO announcer or narrator voice, NO mumbling, NO crowd chatter."',
     '8. Keep imagePrompt and videoPrompt free of any readable text, letters, numbers, speech bubbles, subtitles, or watermarks.',
+    '9. All required information is provided directly in this prompt. Do NOT read external files, run shell commands, or call tools — return the structured JSON response directly. Keep each imagePrompt and videoPrompt concise (~45-75 words) so even long scripts fit cleanly in one JSON response.',
   ].join('\n');
 }
 
@@ -484,27 +522,25 @@ export async function runAgyCliDirect({
   const project = getProject(projectId);
   const paths = getProjectPaths(projectId);
   fs.mkdirSync(paths.root, { recursive: true });
-  const briefPath = path.join(paths.root, 'ai_director_brief.md');
+  const schemaPath = path.join(paths.root, 'ai_director_schema.json');
   const targetLang = normalizeLanguageCode(settings.language || project.settings?.language || detectTextLanguage(scriptText || ''));
-  const beforeUpdatedAt = project.updatedAt;
 
-  const briefContent = [
+  const fullPrompt = [
     buildDirectorSystemInstruction(),
     '',
     '---',
     '',
     buildDirectorUserPrompt({ scriptText, settings, targetLanguage: targetLang, projectId }),
   ].join('\n');
-  fs.writeFileSync(briefPath, briefContent, 'utf8');
-
-  const shortPrompt =
-    `Read the storyboard director brief at "${briefPath}". ` +
-    `Either call MCP tool comic-story-studio.create_or_update_story_plan directly with projectId="${projectId}", ` +
-    `OR reply with ONLY the raw valid JSON object matching {"language","voiceId","voiceReason","scenes":[...]}.`;
+  fs.writeFileSync(schemaPath, JSON.stringify(DIRECTOR_JSON_SCHEMA), 'utf8');
 
   onProgress?.({ progress: 15, message: 'Đang gọi Antigravity CLI (agy) tự động phân cảnh & chọn giọng kể...' });
 
-  const args = ['-p', shortPrompt, '--output-format', 'json'];
+  const args = [
+    '--output-format', 'json',
+    '--json-schema', schemaPath,
+    '--disable-slash-commands',
+  ];
   if (agyModel) args.push('--model', agyModel);
 
   try {
@@ -512,9 +548,12 @@ export async function runAgyCliDirect({
       const child = spawn(exe, args, {
         windowsHide: true,
         shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         signal,
       });
+      child.stdin.on('error', () => { /* ignore EPIPE if child exits early */ });
+      child.stdin.end(fullPrompt, 'utf8');
+
       let out = '';
       let errText = '';
       let timer = setTimeout(() => {
@@ -539,34 +578,33 @@ export async function runAgyCliDirect({
       });
     });
 
-    if (code !== 0) {
-      const combined = `${stderr}\n${stdout}`;
+    const envelope = parseAgyEnvelope(stdout);
+    if (code !== 0 || envelope?.status === 'ERROR') {
+      const combined = `${envelope?.error || ''}\n${stderr}\n${stdout}`;
       if (NEED_AGY_LOGIN_RE.test(combined)) {
         const err = new Error('Antigravity CLI (agy) chưa đăng nhập. Hãy bấm nút "🔑 Đăng nhập agy (1 lần)" trong cửa sổ cài đặt AI.');
         err.code = 'NEED_AGY_LOGIN';
         throw err;
       }
-      throw new Error(`Antigravity CLI lỗi (exit ${code}): ${combined.trim().slice(-400)}`);
-    }
-
-    // Check if agy already wrote straight into the project via MCP!
-    const refreshed = getProject(projectId);
-    if (refreshed.updatedAt !== beforeUpdatedAt && Array.isArray(refreshed.scenes) && refreshed.scenes.length > 0) {
-      return {
-        project: refreshed,
-        chosenVoice: { id: refreshed.settings.voiceId, name: refreshed.settings.voiceId },
-        effectiveLang: refreshed.settings.language,
-        sceneCount: refreshed.scenes.length,
-        preservedCount: 0,
-        pacingWarnings: refreshed.scenes.filter((s) => s.pacingStatus === 'long').map((s) => ({ order: s.order })),
-        engine: 'agy_mcp',
-      };
+      const errDetail = String(envelope?.error || stderr || stdout || '').trim().slice(-400);
+      throw new Error(`Antigravity CLI lỗi (exit ${code}): ${errDetail}`);
     }
 
     onProgress?.({ progress: 80, message: 'Đang nhập phân cảnh từ Antigravity CLI vào dự án...' });
-    const plan = extractJsonObjectFromText(stdout);
+    const plan =
+      envelope?.structured_output && Array.isArray(envelope.structured_output.scenes)
+        ? envelope.structured_output
+        : extractJsonObjectFromText(stdout);
     if (!plan || !Array.isArray(plan.scenes) || plan.scenes.length === 0) {
-      throw new Error('Antigravity CLI chưa trả về phân cảnh JSON hợp lệ.');
+      const snippet = String(envelope?.error || envelope?.response || stderr || stdout || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 240);
+      throw new Error(
+        snippet
+          ? `Antigravity CLI chưa trả về phân cảnh JSON hợp lệ (${snippet}).`
+          : 'Antigravity CLI chưa trả về phân cảnh JSON hợp lệ.',
+      );
     }
 
     const applied = applyAiDirectorPlan({
@@ -582,7 +620,7 @@ export async function runAgyCliDirect({
     return { ...applied, engine: 'agy_json' };
   } finally {
     try {
-      if (fs.existsSync(briefPath)) fs.unlinkSync(briefPath);
+      if (fs.existsSync(schemaPath)) fs.unlinkSync(schemaPath);
     } catch {
       // ignore
     }

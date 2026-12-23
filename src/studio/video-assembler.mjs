@@ -39,10 +39,116 @@ function formatSrtTime(totalSeconds) {
 const escapeConcatPath = (fp) => fp.replace(/\\/g, '/').replace(/'/g, "'\\''");
 const escapeSubtitlesPath = (fp) => fp.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
 
+export const NARRATION_STYLES = {
+  news_broadcast: {
+    id: 'news_broadcast',
+    label: 'Bản tin Thời sự / Điều tra cuốn hút',
+    baseRate: 1.10,
+    hookRate: 1.07,
+    emphasisRate: 1.06,
+    fastRate: 1.14,
+    closingRate: 1.04,
+    leadIn: 0.035,
+    fastLeadIn: 0.025,
+    emphasisLeadIn: 0.05,
+    tailPad: 0.095,
+    fastTailPad: 0.07,
+    emphasisTailPad: 0.20,
+    hookTailPad: 0.16,
+    closingTailPad: 0.18,
+    trimInternalSilence: { stopDuration: 0.26, stopSilence: 0.13, thresholdDb: -38 },
+    broadcastMaster: { lufs: -15, tp: -1.5, lra: 7, chestGainDb: 2.0, presenceGainDb: 2.6, compRatio: 3.0, compMakeup: 2.5 },
+  },
+  fast_viral: {
+    id: 'fast_viral',
+    label: 'Nhịp nhanh Viral / Reels / Shorts',
+    baseRate: 1.16,
+    hookRate: 1.13,
+    emphasisRate: 1.12,
+    fastRate: 1.20,
+    closingRate: 1.10,
+    leadIn: 0.02,
+    fastLeadIn: 0.015,
+    emphasisLeadIn: 0.035,
+    tailPad: 0.06,
+    fastTailPad: 0.045,
+    emphasisTailPad: 0.14,
+    hookTailPad: 0.12,
+    closingTailPad: 0.14,
+    trimInternalSilence: { stopDuration: 0.20, stopSilence: 0.09, thresholdDb: -38 },
+    broadcastMaster: { lufs: -14, tp: -1.5, lra: 6, chestGainDb: 1.8, presenceGainDb: 3.0, compRatio: 3.4, compMakeup: 3.0 },
+  },
+  calm_story: {
+    id: 'calm_story',
+    label: 'Kể chuyện trầm ấm / Tài liệu',
+    baseRate: 1.01,
+    hookRate: 1.00,
+    emphasisRate: 0.99,
+    fastRate: 1.04,
+    closingRate: 0.98,
+    leadIn: 0.06,
+    fastLeadIn: 0.05,
+    emphasisLeadIn: 0.07,
+    tailPad: 0.17,
+    fastTailPad: 0.14,
+    emphasisTailPad: 0.24,
+    hookTailPad: 0.20,
+    closingTailPad: 0.22,
+    trimInternalSilence: { stopDuration: 0.45, stopSilence: 0.24, thresholdDb: -40 },
+    broadcastMaster: { lufs: -16, tp: -1.5, lra: 8, chestGainDb: 2.2, presenceGainDb: 1.8, compRatio: 2.4, compMakeup: 2.0 },
+  },
+  raw_standard: {
+    id: 'raw_standard',
+    label: 'Nguyên bản TTS',
+    baseRate: 1.0,
+    hookRate: 1.0,
+    emphasisRate: 1.0,
+    fastRate: 1.0,
+    closingRate: 1.0,
+    leadIn: 0.06,
+    fastLeadIn: 0.06,
+    emphasisLeadIn: 0.06,
+    tailPad: 0.14,
+    fastTailPad: 0.14,
+    emphasisTailPad: 0.14,
+    hookTailPad: 0.14,
+    closingTailPad: 0.14,
+    trimInternalSilence: null,
+    broadcastMaster: null,
+  },
+};
+
+export function resolveNarrationProfile(styleId) {
+  const key = String(styleId || 'news_broadcast').trim().toLowerCase();
+  return NARRATION_STYLES[key] || NARRATION_STYLES.news_broadcast;
+}
+
+const TWIST_START_RE = /^(?:하지만|그런데|그러나|사실|충격|그런데도|하지만요|Nhưng|Hóa ra|Thế nhưng|Tuy nhiên|However|But|Yet|Suddenly)/iu;
+const EMPHASIS_END_RE = /[?!？！…]\s*$|\.\.\.\s*$/;
+
+export function analyzeSceneRhythm({ text = '', sceneIndex = 0, totalScenes = 1, profile = NARRATION_STYLES.news_broadcast }) {
+  const clean = String(text || '').trim();
+  if (sceneIndex <= 1) {
+    return { targetVoiceRate: profile.hookRate, leadIn: profile.leadIn, tailPad: profile.hookTailPad, beatType: 'hook' };
+  }
+  if (totalScenes > 2 && sceneIndex === totalScenes - 1) {
+    return { targetVoiceRate: profile.closingRate, leadIn: profile.leadIn, tailPad: profile.closingTailPad, beatType: 'closing' };
+  }
+  if (EMPHASIS_END_RE.test(clean) || TWIST_START_RE.test(clean)) {
+    return { targetVoiceRate: profile.emphasisRate, leadIn: profile.emphasisLeadIn, tailPad: profile.emphasisTailPad, beatType: 'emphasis' };
+  }
+  const clauseCount = clean.split(/[,、，;；.!?。！？]+/).filter((part) => part.trim()).length;
+  if (clean.length > 0 && clean.length <= 42 && (clauseCount >= 2 || clean.length <= 32)) {
+    return { targetVoiceRate: profile.fastRate, leadIn: profile.fastLeadIn, tailPad: profile.fastTailPad, beatType: 'fast_drive' };
+  }
+  return { targetVoiceRate: profile.baseRate, leadIn: profile.leadIn, tailPad: profile.tailPad, beatType: 'flow' };
+}
+
 export function computeSceneSyncPlan({
   originalVideoSec,
   rawAudioSec,
   syncMode = 'smart',
+  targetVoiceRate = 1.0,
   minVoiceRate = 0.92,
   maxVoiceRate = 1.2,
   maxVideoSpeedup = 1.25,
@@ -69,36 +175,39 @@ export function computeSceneSyncPlan({
 
   const windowSec = Math.max(0.4, V - margin);
   const minStretch = 1 / Math.max(1.0, Number(maxVideoSpeedup) || 1.25);
+  const effectiveBaseRate = Math.max(minVoiceRate, Math.min(1.25, Number(targetVoiceRate) || 1.0));
+  const effectiveMaxRate = Math.max(maxVoiceRate, Math.min(1.32, effectiveBaseRate + 0.14));
+  const targetAdjusted = A / effectiveBaseRate;
 
-  let voiceRate = 1.0;
+  let voiceRate = effectiveBaseRate;
   let finalSceneSec = V;
   let videoStretch = 1.0;
   let status = 'natural_fit';
 
-  if (A + margin <= V) {
+  if (targetAdjusted + margin <= V) {
     if (syncMode === 'smart') {
-      // Natural voice speed (keep very short lines slightly relaxed without dragging)
-      voiceRate = A < 2.6 ? Math.max(minVoiceRate, 0.96) : 1.0;
+      // Natural dynamic voice speed (keep very short lines slightly relaxed without dragging)
+      voiceRate = A < 2.2 && effectiveBaseRate <= 1.02 ? Math.max(minVoiceRate, 0.96) : effectiveBaseRate;
       const adjusted = A / voiceRate;
-      // Cut cleanly right after narration finishes (+0.26s margin) so ZERO dead air remains
-      finalSceneSec = Math.min(V, Math.max(1.8, adjusted + margin));
+      // Cut cleanly right after narration finishes (+leadIn/+tailPad margin) so ZERO dead air remains
+      finalSceneSec = Math.min(V, Math.max(1.6, adjusted + margin));
       // Speed up video gently (at most maxVideoSpeedup, e.g. 1.25x) and trim any extra tail cleanly
       const idealStretch = finalSceneSec / V;
       videoStretch = Math.max(minStretch, idealStretch);
       status = idealStretch < minStretch ? 'trimmed_and_paced' : 'tightened_video';
     } else {
-      voiceRate = 1.0;
+      voiceRate = effectiveBaseRate;
       finalSceneSec = V;
       videoStretch = 1.0;
       status = 'padded_silence';
     }
   } else if (syncMode === 'preserve_video') {
-    voiceRate = Math.min(1.45, A / windowSec);
+    voiceRate = Math.min(1.45, Math.max(effectiveBaseRate, A / windowSec));
     finalSceneSec = V;
     videoStretch = 1.0;
-    status = voiceRate > maxVoiceRate ? 'voice_accelerated_fixed_video' : 'voice_matched_fixed_video';
+    status = voiceRate > effectiveMaxRate ? 'voice_accelerated_fixed_video' : 'voice_matched_fixed_video';
   } else {
-    voiceRate = Math.max(1.0, Math.min(maxVoiceRate, A / windowSec));
+    voiceRate = Math.max(effectiveBaseRate, Math.min(effectiveMaxRate, A / windowSec));
     const adjusted = A / voiceRate;
     finalSceneSec = Math.max(V, adjusted + margin);
     videoStretch = finalSceneSec / V;
@@ -116,6 +225,58 @@ export function computeSceneSyncPlan({
     tailPad,
     status,
   };
+}
+
+async function prepareSceneNarrationAudio({ inputPath, outWavPath, profile, signal }) {
+  if (!inputPath || !fs.existsSync(inputPath)) return null;
+  if (!profile?.trimInternalSilence && !profile?.broadcastMaster) {
+    return null;
+  }
+  const { ffmpeg } = resolveMediaBinaries();
+  const filters = [
+    'aformat=sample_rates=44100:channel_layouts=stereo',
+    'asetpts=N/SR/TB',
+  ];
+  if (profile.trimInternalSilence) {
+    const { stopDuration, stopSilence, thresholdDb } = profile.trimInternalSilence;
+    filters.push(
+      `silenceremove=stop_periods=-1:stop_duration=${stopDuration}:stop_threshold=${thresholdDb}dB:stop_silence=${stopSilence}`,
+      'asetpts=N/SR/TB',
+    );
+  }
+  if (profile.broadcastMaster) {
+    const { lufs, tp, lra, chestGainDb, presenceGainDb, compRatio, compMakeup } = profile.broadcastMaster;
+    filters.push(
+      'highpass=f=85',
+      `equalizer=f=185:t=q:w=1.2:g=${chestGainDb}`,
+      `equalizer=f=3200:t=q:w=1.1:g=${presenceGainDb}`,
+      `acompressor=threshold=-20dB:ratio=${compRatio}:attack=8:release=110:makeup=${compMakeup}`,
+      `loudnorm=I=${lufs}:TP=${tp}:LRA=${lra}`,
+      'aresample=44100',
+      'asetpts=N/SR/TB',
+    );
+  }
+  try {
+    await runCommandBin(
+      ffmpeg,
+      [
+        '-v', 'error', '-nostdin', '-y',
+        '-i', inputPath,
+        '-af', filters.join(','),
+        '-ar', '44100', '-ac', '2',
+        '-c:a', 'pcm_s16le',
+        outWavPath,
+      ],
+      { signal, timeoutMs: 60_000 },
+    );
+    const info = await probeMedia(outWavPath, signal);
+    if (info.hasAudio && info.duration >= 0.2) {
+      return { path: outWavPath, duration: info.duration };
+    }
+  } catch (err) {
+    if (signal?.aborted) throw err;
+  }
+  return null;
 }
 
 async function runWithConcurrency(items, limit, worker) {
@@ -203,9 +364,11 @@ export function resolveVeoAudioMode(syncOptions = {}, projectSettings = {}) {
 }
 
 function buildVeoSfxFilterChain(stretchRatio, veoAudioMode, targetSec) {
+  const ratio = Number(stretchRatio) || 1;
   const base = [
-    buildAtempoChain(stretchRatio),
     'aformat=sample_rates=44100:channel_layouts=stereo',
+    'asetpts=N/SR/TB',
+    ...(Math.abs(ratio - 1) > 0.005 ? [buildAtempoChain(ratio), 'asetpts=N/SR/TB'] : []),
   ];
   if (veoAudioMode === 'sfx_only') {
     // Suppress center-panned human speech (Mid) while preserving stereo SFX/foley (Side),
@@ -222,7 +385,7 @@ function buildVeoSfxFilterChain(stretchRatio, veoAudioMode, targetSec) {
   } else {
     base.push('volume=0.12');
   }
-  base.push('apad', `atrim=0:${targetSec.toFixed(3)}`, 'asetpts=PTS-STARTPTS');
+  base.push('apad', `atrim=0:${targetSec.toFixed(3)}`, 'asetpts=N/SR/TB');
   return base.join(',');
 }
 
@@ -300,6 +463,7 @@ export async function assembleStoryMasterVideo({
   const workDir = fs.mkdtempSync(path.join(paths.exports, '.assemble-'));
 
   const syncMode = syncOptions.syncMode || project.settings?.syncMode || 'smart';
+  const profile = resolveNarrationProfile(syncOptions.narrationStyle || project.settings?.narrationStyle || 'news_broadcast');
   const minVoiceRate = Number(syncOptions.minVoiceRate ?? project.settings?.minVoiceRate ?? 0.92);
   const maxVoiceRate = Number(syncOptions.maxVoiceRate ?? project.settings?.maxVoiceRate ?? 1.2);
   const maxVideoSpeedup = Number(syncOptions.maxVideoSpeedup ?? project.settings?.maxVideoSpeedup ?? 1.25);
@@ -307,8 +471,6 @@ export async function assembleStoryMasterVideo({
   const keepAmbientAudio = veoAudioMode !== 'mute';
   const burnSubtitles = Boolean(syncOptions.burnSubtitles ?? project.settings?.burnSubtitles ?? false);
   const autoTranslate = syncOptions.autoTranslate !== false;
-  const leadIn = 0.08;
-  const tailPad = 0.18;
 
   try {
     let spokenLines = rawLines;
@@ -384,15 +546,38 @@ export async function assembleStoryMasterVideo({
         { keepAudio: keepAmbientAudio, sharpen: resSpec.sharpen, crf: resSpec.crf },
       );
       const videoInfo = await probeMedia(rawSceneVideo, signal);
+      const rhythm = analyzeSceneRhythm({
+        text: tts.text,
+        sceneIndex: i,
+        totalScenes: selectedScenes.length,
+        profile,
+      });
+
+      let voiceInputPath = tts.path;
+      let voiceRawDuration = tts.duration;
+      if (tts.path && tts.duration > 0.05) {
+        const prepared = await prepareSceneNarrationAudio({
+          inputPath: tts.path,
+          outWavPath: path.join(sceneDir, 'vo_ready.wav'),
+          profile,
+          signal,
+        });
+        if (prepared) {
+          voiceInputPath = prepared.path;
+          voiceRawDuration = prepared.duration;
+        }
+      }
+
       const syncPlan = computeSceneSyncPlan({
         originalVideoSec: videoInfo.duration,
-        rawAudioSec: tts.duration,
+        rawAudioSec: voiceRawDuration,
         syncMode,
+        targetVoiceRate: rhythm.targetVoiceRate,
         minVoiceRate,
         maxVoiceRate,
         maxVideoSpeedup,
-        leadIn,
-        tailPad,
+        leadIn: rhythm.leadIn,
+        tailPad: rhythm.tailPad,
       });
 
       const segPath = path.join(workDir, `segment_${String(i + 1).padStart(4, '0')}.mp4`);
@@ -404,54 +589,67 @@ export async function assembleStoryMasterVideo({
         includeFps: true,
       });
 
-      const args = ['-v', 'error', '-nostdin', '-y', '-i', rawSceneVideo];
-      const delayMs = Math.round(leadIn * 1000);
-      const fadeOutStart = Math.max(0.1, syncPlan.finalSceneSec - 0.045).toFixed(3);
+      const delayMs = Math.round(syncPlan.leadIn * 1000);
+      const fadeOutStart = Math.max(0.05, syncPlan.finalSceneSec - 0.025).toFixed(3);
+      const encodeSegment = async (useAmbient) => {
+        const args = ['-v', 'error', '-nostdin', '-y', '-i', rawSceneVideo];
+        if (voiceInputPath && voiceRawDuration > 0.05) {
+          args.push('-i', voiceInputPath);
+          const voiceFilters = [
+            'aformat=sample_rates=44100:channel_layouts=stereo',
+            'asetpts=N/SR/TB',
+          ];
+          if (Math.abs(syncPlan.voiceRate - 1.0) > 0.005) {
+            voiceFilters.push(buildAtempoChain(syncPlan.voiceRate), 'asetpts=N/SR/TB');
+          }
+          if (delayMs > 0) voiceFilters.push(`adelay=${delayMs}|${delayMs}`);
+          voiceFilters.push('apad', `atrim=0:${syncPlan.finalSceneSec.toFixed(3)}`, 'asetpts=N/SR/TB');
 
-      if (tts.path && tts.duration > 0.05) {
-        args.push('-i', tts.path);
-        const voiceFilters = [];
-        if (Math.abs(syncPlan.voiceRate - 1.0) > 0.005) voiceFilters.push(buildAtempoChain(syncPlan.voiceRate));
-        voiceFilters.push(`adelay=${delayMs}|${delayMs}`);
-        voiceFilters.push('aformat=sample_rates=44100:channel_layouts=stereo');
-        voiceFilters.push('apad');
-
-        if (keepAmbientAudio && videoInfo.hasAudio) {
+          if (useAmbient && videoInfo.hasAudio) {
+            const sfxChain = buildVeoSfxFilterChain(1 / syncPlan.videoStretch, veoAudioMode, syncPlan.finalSceneSec);
+            const fc =
+              `[0:v]${vf}[v];` +
+              `[1:a]${voiceFilters.join(',')},afade=t=in:st=0:d=0.012,afade=t=out:st=${fadeOutStart}:d=0.025,asplit=2[vo_main][vo_sc];` +
+              `[0:a]${sfxChain}[sfx_raw];` +
+              `[sfx_raw][vo_sc]sidechaincompress=threshold=0.022:ratio=7:attack=12:release=260[sfx_duck];` +
+              `[vo_main][sfx_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=N/SR/TB[a]`;
+            args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
+          } else {
+            // Pure TTS narration track: completely discard Veo 3's [0:a] audio stream!
+            const fc =
+              `[0:v]${vf}[v];` +
+              `[1:a]${voiceFilters.join(',')},afade=t=in:st=0:d=0.012,afade=t=out:st=${fadeOutStart}:d=0.025[a]`;
+            args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
+          }
+        } else if (useAmbient && videoInfo.hasAudio) {
           const sfxChain = buildVeoSfxFilterChain(1 / syncPlan.videoStretch, veoAudioMode, syncPlan.finalSceneSec);
-          const fc =
-            `[0:v]${vf}[v];` +
-            `[1:a]${voiceFilters.join(',')},atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.025,afade=t=out:st=${fadeOutStart}:d=0.045,asplit=2[vo_main][vo_sc];` +
-            `[0:a]${sfxChain}[sfx_raw];` +
-            `[sfx_raw][vo_sc]sidechaincompress=threshold=0.022:ratio=7:attack=12:release=260[sfx_duck];` +
-            `[vo_main][sfx_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]`;
+          const fc = `[0:v]${vf}[v];[0:a]${sfxChain}[a]`;
           args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
         } else {
-          // Pure TTS narration track: completely discard Veo 3's [0:a] audio stream!
-          const fc =
-            `[0:v]${vf}[v];` +
-            `[1:a]${voiceFilters.join(',')},atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.025,afade=t=out:st=${fadeOutStart}:d=0.045[a]`;
-          args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
+          args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+          args.push('-vf', vf, '-map', '0:v:0', '-map', '1:a:0');
         }
-      } else if (keepAmbientAudio && videoInfo.hasAudio) {
-        const sfxChain = buildVeoSfxFilterChain(1 / syncPlan.videoStretch, veoAudioMode, syncPlan.finalSceneSec);
-        const fc = `[0:v]${vf}[v];[0:a]${sfxChain}[a]`;
-        args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
-      } else {
-        args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
-        args.push('-vf', vf, '-map', '0:v:0', '-map', '1:a:0');
+
+        args.push(
+          '-t', syncPlan.finalSceneSec.toFixed(3),
+          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', resSpec.crf,
+          '-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2',
+          '-movflags', '+faststart',
+          segPath,
+        );
+        await runCommandBin(ffmpeg, args, { signal });
+      };
+
+      await encodeSegment(keepAmbientAudio);
+      let segInfo = await probeMedia(segPath, signal);
+      let actualSec = segInfo.videoDuration || segInfo.duration || syncPlan.finalSceneSec;
+
+      // Per-segment audio integrity guard: never accept a dropped/silent audio stream
+      if (voiceInputPath && voiceRawDuration > 0.05 && (!segInfo.hasAudio || segInfo.audioDuration < Math.max(0.4, actualSec - 0.8))) {
+        await encodeSegment(false);
+        segInfo = await probeMedia(segPath, signal);
+        actualSec = segInfo.videoDuration || segInfo.duration || syncPlan.finalSceneSec;
       }
-
-      args.push(
-        '-t', syncPlan.finalSceneSec.toFixed(3),
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', resSpec.crf,
-        '-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2',
-        '-movflags', '+faststart',
-        segPath,
-      );
-
-      await runCommandBin(ffmpeg, args, { signal });
-      const segInfo = await probeMedia(segPath, signal);
-      const actualSec = segInfo.duration || syncPlan.finalSceneSec;
 
       alignDone += 1;
       onProgress?.({
@@ -467,6 +665,7 @@ export async function assembleStoryMasterVideo({
         tts,
         selectedClips,
         syncPlan,
+        beatType: rhythm.beatType,
       };
     });
 
@@ -476,7 +675,7 @@ export async function assembleStoryMasterVideo({
     let runningStartSec = 0;
 
     for (let i = 0; i < renderedSegments.length; i++) {
-      const { segPath, actualSec, scene, tts, selectedClips, syncPlan } = renderedSegments[i];
+      const { segPath, actualSec, scene, tts, selectedClips, syncPlan, beatType } = renderedSegments[i];
       segmentFiles.push(segPath);
       const startSec = Math.round(runningStartSec * 1000) / 1000;
       const endSec = Math.round((runningStartSec + actualSec) * 1000) / 1000;
@@ -495,13 +694,14 @@ export async function assembleStoryMasterVideo({
         finalSceneSec: Math.round(actualSec * 1000) / 1000,
         startSec,
         endSec,
+        beatType,
         status: syncPlan.status,
       });
 
       if (tts.text) {
         srtBlocks.push(
           `${srtBlocks.length + 1}\n` +
-            `${formatSrtTime(startSec + leadIn)} --> ${formatSrtTime(Math.max(startSec + leadIn + 0.5, endSec - 0.08))}\n` +
+            `${formatSrtTime(startSec + syncPlan.leadIn)} --> ${formatSrtTime(Math.max(startSec + syncPlan.leadIn + 0.5, endSec - 0.08))}\n` +
             `${tts.text}\n`,
         );
       }
@@ -513,7 +713,19 @@ export async function assembleStoryMasterVideo({
     fs.writeFileSync(listFile, segmentFiles.map((f) => `file '${escapeConcatPath(f)}'`).join('\n'), 'utf8');
 
     const rawMasterPath = path.join(workDir, `story_master_raw_${ts}.mp4`);
-    await runCommandBin(ffmpeg, ['-v', 'error', '-nostdin', '-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', '-movflags', '+faststart', rawMasterPath], { signal });
+    await runCommandBin(
+      ffmpeg,
+      [
+        '-v', 'error', '-nostdin', '-y',
+        '-f', 'concat', '-safe', '0', '-i', listFile,
+        '-c:v', 'copy',
+        '-af', 'aresample=async=1:first_pts=0',
+        '-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2',
+        '-movflags', '+faststart',
+        rawMasterPath,
+      ],
+      { signal, timeoutMs: 1_200_000 },
+    );
 
     const srtFile = `subtitles_${ts}.srt`;
     const srtPath = path.join(paths.exports, srtFile);
@@ -563,12 +775,15 @@ export async function assembleStoryMasterVideo({
       voiceId: chosenVoice.id,
       voiceName: chosenVoice.name,
       syncMode,
+      narrationStyle: profile.id,
+      narrationStyleLabel: profile.label,
       veoAudioMode,
       outputResolution: resSpec.tier,
       comicSharpened: resSpec.sharpen,
       enhancerVersion: resSpec.sharpen ? 'cas_v1.2' : 'standard',
       width: masterInfo.width || width,
       height: masterInfo.height || height,
+      audioDurationSec: Math.round((masterInfo.audioDuration || 0) * 1000) / 1000,
       totalDurationSec: Math.round((masterInfo.duration || runningStartSec) * 1000) / 1000,
       sceneTimings,
       createdAt: new Date().toISOString(),

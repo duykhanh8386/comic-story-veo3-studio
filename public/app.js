@@ -333,6 +333,7 @@ function collectSettingsFromUI() {
     language: $('voiceLanguageSelect')?.value || $('scriptLanguageSelect')?.value || 'vi',
     voiceId: $('voiceSelect').value || state.health?.adamVoice?.id,
     syncMode: $('syncModeSelect').value || 'smart',
+    narrationStyle: $('narrationStyleSelect')?.value || 'news_broadcast',
     outputResolution: $('outputResolutionSelect')?.value || '1080p',
     veoAudioMode: $('veoAudioModeSelect')?.value || 'sfx_only',
     keepAmbientAudio: ($('veoAudioModeSelect')?.value || 'sfx_only') !== 'mute',
@@ -427,6 +428,7 @@ function renderProject() {
   const projLang = s.language || (p.scriptText ? detectClientLanguage(p.scriptText) : 'vi');
   populateVoiceSelectForLanguage(projLang, s.voiceId);
   $('syncModeSelect').value = s.syncMode || 'smart';
+  if ($('narrationStyleSelect')) $('narrationStyleSelect').value = s.narrationStyle || 'news_broadcast';
   if ($('outputResolutionSelect')) $('outputResolutionSelect').value = s.outputResolution || '1080p';
   if ($('veoAudioModeSelect')) $('veoAudioModeSelect').value = s.veoAudioMode || 'sfx_only';
   $('chkBurnSubs').checked = Boolean(s.burnSubtitles);
@@ -2063,6 +2065,7 @@ async function init() {
     'mascotStyleTextarea',
     'voiceSelect',
     'syncModeSelect',
+    'narrationStyleSelect',
     'outputResolutionSelect',
     'veoAudioModeSelect',
     'chkBurnSubs',
@@ -2518,6 +2521,7 @@ async function init() {
       language: $('voiceLanguageSelect').value,
       voiceId: $('voiceSelect').value,
       syncMode: $('syncModeSelect').value,
+      narrationStyle: $('narrationStyleSelect')?.value || 'news_broadcast',
       outputResolution: $('outputResolutionSelect')?.value || '1080p',
       veoAudioMode: $('veoAudioModeSelect')?.value || 'sfx_only',
       keepAmbientAudio: ($('veoAudioModeSelect')?.value || 'sfx_only') !== 'mute',

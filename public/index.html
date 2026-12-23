@@ -386,6 +386,17 @@
               </div>
 
               <div>
+                <label for="narrationStyleSelect">Nhịp đọc &amp; chất giọng Bản tin (Broadcast Mastering)</label>
+                <select id="narrationStyleSelect" class="select">
+                  <option value="news_broadcast" selected>🎙️ Bản tin Thời sự / Điều tra cuốn hút (Khuyên dùng) — Nhịp linh hoạt 1.06x–1.14x, nén giọng &amp; chuẩn âm lượng -15 LUFS</option>
+                  <option value="fast_viral">⚡ Nhịp nhanh Viral / Shorts — Siêu cuốn 1.12x–1.20x, cắt sạch khoảng chết</option>
+                  <option value="calm_story">📖 Kể chuyện trầm ấm / Tài liệu — Nhịp 1.0x có khoảng lắng, cân bằng âm lượng</option>
+                  <option value="raw_standard">🎛️ Nguyên bản TTS (Không xử lý EQ / Không tăng tốc)</option>
+                </select>
+                <p class="hint">Tự nén khoảng lặng chết trong câu, biến tấu nhịp theo câu hỏi/cao trào và cân đều âm lượng studio giữa mọi cảnh.</p>
+              </div>
+
+              <div>
                 <label for="outputResolutionSelect">Độ phân giải Video Lớn xuất ra (Final Output)</label>
                 <select id="outputResolutionSelect" class="select">
                   <option value="1080p" selected>Full HD 1080p (1920×1080 / 1080×1920 · Làm nét nét mực CAS Pro — Mặc định)</option>

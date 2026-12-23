@@ -784,6 +784,7 @@ function buildApp() {
         language: requestedLang,
         outputResolution: req.body?.outputResolution || p.settings?.outputResolution || '1080p',
         syncMode: req.body?.syncMode || p.settings?.syncMode || 'smart',
+        narrationStyle: req.body?.narrationStyle || p.settings?.narrationStyle || 'news_broadcast',
         minVoiceRate: req.body?.minVoiceRate ?? p.settings?.minVoiceRate ?? 0.92,
         maxVoiceRate: req.body?.maxVoiceRate ?? p.settings?.maxVoiceRate ?? 1.2,
         maxVideoSpeedup: req.body?.maxVideoSpeedup ?? p.settings?.maxVideoSpeedup ?? 1.25,
@@ -796,6 +797,7 @@ function buildApp() {
         proj.settings.outputResolution = syncOptions.outputResolution;
         proj.settings.voiceId = voiceConfig.id;
         proj.settings.syncMode = syncOptions.syncMode;
+        proj.settings.narrationStyle = syncOptions.narrationStyle;
         proj.settings.veoAudioMode = syncOptions.veoAudioMode;
         proj.settings.keepAmbientAudio = syncOptions.keepAmbientAudio;
         proj.settings.burnSubtitles = syncOptions.burnSubtitles;

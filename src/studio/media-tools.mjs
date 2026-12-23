@@ -193,20 +193,33 @@ export async function probeMedia(filePath, signal) {
   const { ffprobe } = resolveMediaBinaries();
   const { stdout } = await runCommandBin(
     ffprobe,
-    ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,width,height,r_frame_rate', '-of', 'json', filePath],
+    ['-v', 'error', '-show_entries', 'format=duration:stream=codec_type,duration,width,height,r_frame_rate', '-of', 'json', filePath],
     { signal, timeoutMs: 30_000 },
   );
   const parsed = JSON.parse(stdout || '{}');
   const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
   const videoStream = streams.find((s) => s.codec_type === 'video');
   const audioStream = streams.find((s) => s.codec_type === 'audio');
-  const duration = Number(parsed.format?.duration);
+  const formatDuration = Number(parsed.format?.duration);
+  const duration = Number.isFinite(formatDuration) && formatDuration > 0 ? formatDuration : 0;
+  const rawVideoDur = Number(videoStream?.duration);
+  const rawAudioDur = Number(audioStream?.duration);
+  const hasVideo = Boolean(videoStream);
+  const hasAudio = Boolean(audioStream);
+  const videoDuration = hasVideo
+    ? Number.isFinite(rawVideoDur) && rawVideoDur > 0 ? rawVideoDur : duration
+    : 0;
+  const audioDuration = hasAudio
+    ? Number.isFinite(rawAudioDur) && rawAudioDur > 0 ? rawAudioDur : duration
+    : 0;
   return {
-    duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
+    duration,
+    videoDuration,
+    audioDuration,
     width: Number(videoStream?.width) || 0,
     height: Number(videoStream?.height) || 0,
-    hasVideo: Boolean(videoStream),
-    hasAudio: Boolean(audioStream),
+    hasVideo,
+    hasAudio,
     frameRate: videoStream?.r_frame_rate || null,
   };
 }

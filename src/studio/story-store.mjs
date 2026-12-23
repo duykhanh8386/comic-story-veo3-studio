@@ -56,6 +56,7 @@ export function createDefaultSettings() {
     language: 'vi',
     voiceId: 'capcut:vi:BV075_streaming',
     syncMode: 'smart',
+    narrationStyle: 'news_broadcast',
     minVoiceRate: 0.92,
     maxVoiceRate: 1.2,
     maxVideoSpeedup: 1.25,

@@ -133,18 +133,36 @@ function buildAllNarratorVoices() {
 
   // --- KO: Native Korean ElevenLabs voices + Adam Multilingual + CapCut KO ---
   const koEleven = Array.isArray(elevenVoices.ko) ? elevenVoices.ko : [];
-  koEleven.slice(0, 30).forEach(([vid, label, gender], idx) => {
-    const isTop = vid === 'ZJCNdZEjYwkOElxugmW2' || idx === 0;
+  const koPriority = new Map([
+    ['ZJCNdZEjYwkOElxugmW2', 0],
+    ['v1jVu1Ky28piIPEJqRrm', 1],
+    ['s07IwTCOrCDCaETjUVjx', 2],
+    ['uyVNoMrnUku1dZyVEXwD', 3],
+  ]);
+  const koTopSlice = koEleven.slice(0, 30);
+  koTopSlice.sort((a, b) => {
+    const ra = koPriority.has(a[0]) ? koPriority.get(a[0]) : 99;
+    const rb = koPriority.has(b[0]) ? koPriority.get(b[0]) : 99;
+    return ra - rb;
+  });
+  koTopSlice.forEach(([vid, label, gender], idx) => {
+    const isChangWook = vid === 'ZJCNdZEjYwkOElxugmW2' || (idx === 0 && !koPriority.has(vid));
+    const isRadio = vid === 'v1jVu1Ky28piIPEJqRrm';
+    const displayName = isRadio
+      ? `${label} · Bản tin Radio (ElevenLabs Hàn - Khuyên dùng)`
+      : isChangWook
+        ? `${label} (ElevenLabs Hàn - Khuyên dùng)`
+        : `${label} (ElevenLabs Hàn)`;
     pushUnique({
       id: `elevenlabs:ko:${vid}`,
-      name: isTop ? `${label} (ElevenLabs Hàn - Khuyên dùng)` : `${label} (ElevenLabs Hàn)`,
+      name: displayName,
       providerVoiceId: vid,
       resourceId: '7369525170723099153',
       platform: '11labs',
       source: 'elevenlabs',
       language: 'ko',
       gender: gender || 'unknown',
-      recommended: isTop || vid === 'uyVNoMrnUku1dZyVEXwD' || vid === 's07IwTCOrCDCaETjUVjx',
+      recommended: isChangWook || isRadio || vid === 'uyVNoMrnUku1dZyVEXwD' || vid === 's07IwTCOrCDCaETjUVjx',
     });
   });
   pushUnique({

@@ -314,6 +314,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
         continue;
       }
 
+      const prevAudioFiltered = validMode !== 'keyframes' && isAudioFilteredError({ message: scene.lastError || '' });
       const task = {
         id: `q_${crypto.randomUUID().slice(0, 8)}`,
         batchId: currentBatchId,
@@ -322,8 +323,9 @@ export function createRenderQueue({ resolveReferenceItems }) {
         sceneOrder: scene.order,
         mode: validMode,
         reuseExistingKeyframes: Boolean(onlyPending && validMode === 'one_shot'),
-        audioFallbackTried: false,
-        videoPromptOverride: '',
+        audioFallbackAttempt: prevAudioFiltered ? 1 : 0,
+        videoPromptOverride: prevAudioFiltered ? buildSilentFallbackVideoPrompt(scene.videoPrompt, 1) : '',
+        preferAlternateKeyframe: false,
         status: 'queued',
         phase: 'queued',
         stepStage: 1,
@@ -402,10 +404,13 @@ export function createRenderQueue({ resolveReferenceItems }) {
   }
 
   function requeueForSilentVideoFallback(task, sceneOrder, originalVideoPrompt) {
-    task.audioFallbackTried = true;
+    const nextTier = (Number(task.audioFallbackAttempt) || 0) + 1;
+    task.audioFallbackAttempt = nextTier;
     task.mode = 'videos';
-    task.videoPromptOverride = buildSilentFallbackVideoPrompt(originalVideoPrompt);
+    task.videoPromptOverride = buildSilentFallbackVideoPrompt(originalVideoPrompt, nextTier);
+    task.preferAlternateKeyframe = nextTier >= 2;
     task._controller = new AbortController();
+    const altNote = nextTier >= 2 ? ' + đổi ảnh khung phụ' : '';
     setTaskState(task, {
       status: 'queued',
       phase: 'video_prepare',
@@ -413,7 +418,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
       progress: 12,
       finishedAt: null,
       error: null,
-      message: `Cảnh ${sceneOrder}: Veo 3 lọc âm thanh (PUBLIC_ERROR_AUDIO_FILTERED) → Tự động tạo lại bản video không âm thanh...`,
+      message: `Cảnh ${sceneOrder}: Veo 3 lọc âm thanh (lần ${nextTier}/2) → Tự động chuyển sang prompt chuyển động hình ảnh thuần (không từ khóa âm thanh${altNote})...`,
     });
     try {
       mutateProject(task.projectId, (proj) => {
@@ -421,7 +426,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
         if (s) {
           s.status = s.videos?.length ? 'video_ready' : s.keyframeImages?.length ? 'image_ready' : 'draft';
           s.lastError = null;
-          s.notice = 'Veo 3 lọc âm thanh gốc (PUBLIC_ERROR_AUDIO_FILTERED) — Đang tự động tạo lại video không âm thanh.';
+          s.notice = `Veo 3 lọc âm thanh gốc (PUBLIC_ERROR_AUDIO_FILTERED) — Đang tự thử lại mức ${nextTier}/2 (chuyển động hình ảnh thuần${altNote}).`;
         }
       });
     } catch {
@@ -674,8 +679,8 @@ export function createRenderQueue({ resolveReferenceItems }) {
           const s = proj.scenes.find((x) => x.id === liveScene.id);
           if (!s) return;
           s.status = 'video_ready';
-          if (task.audioFallbackTried) {
-            s.notice = 'Đã tự động tạo video không âm thanh do Veo 3 lọc âm thanh gốc (PUBLIC_ERROR_AUDIO_FILTERED).';
+          if ((Number(task.audioFallbackAttempt) || 0) > 0) {
+            s.notice = `Đã tự động tạo video không âm thanh (mức ${task.audioFallbackAttempt}/2) do Veo 3 lọc âm thanh gốc (PUBLIC_ERROR_AUDIO_FILTERED).`;
           } else if (submitted.notice) {
             s.notice = submitted.notice;
           }
@@ -703,7 +708,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
         }
         if (
           isAudioFilteredError(err) &&
-          !task.audioFallbackTried &&
+          (Number(task.audioFallbackAttempt) || 0) < 2 &&
           task.status !== 'cancelled' &&
           !haltingPromise &&
           haltedAlert?.code !== 'verification_required'
@@ -774,9 +779,15 @@ export function createRenderQueue({ resolveReferenceItems }) {
       const freshScene = freshProj.scenes.find((s) => s.id === task.sceneId);
       if (!freshScene) throw new Error('Phân cảnh đã bị xóa.');
 
-      const existingImg =
+      let existingImg =
         freshScene.keyframeImages.find((x) => x.id === freshScene.selectedImageId) ||
         freshScene.keyframeImages[0];
+      if (task.preferAlternateKeyframe && Array.isArray(freshScene.keyframeImages) && freshScene.keyframeImages.length > 1) {
+        const altImg = freshScene.keyframeImages.find(
+          (x) => x.id !== freshScene.selectedImageId && x.filePath && fs.existsSync(x.filePath),
+        );
+        if (altImg) existingImg = altImg;
+      }
       const hasValidExistingImg = Boolean(existingImg?.filePath && fs.existsSync(existingImg.filePath));
 
       let ranStage1 = false;
@@ -942,7 +953,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
             } else if (haltedAlert?.code === 'verification_required' && !isVerificationRequiredError(err)) {
               setTaskState(next, { status: 'cancelled', phase: 'cancelled', message: `Cảnh ${next.sceneOrder}: Đã dừng do Google Flow yêu cầu xác minh.` });
               break;
-            } else if (isAudioFilteredError(err) && !next.audioFallbackTried && next.status !== 'cancelled') {
+            } else if (isAudioFilteredError(err) && (Number(next.audioFallbackAttempt) || 0) < 2 && next.status !== 'cancelled') {
               let origPrompt = '';
               try {
                 origPrompt = getProject(next.projectId)?.scenes?.find((x) => x.id === next.sceneId)?.videoPrompt || '';

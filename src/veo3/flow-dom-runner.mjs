@@ -1430,21 +1430,31 @@ export async function generateKeyframesForScene({
   return { images, notice };
 }
 
-export function buildSilentFallbackVideoPrompt(originalPrompt) {
+export function buildSilentFallbackVideoPrompt(originalPrompt, tier = 1) {
+  if ((Number(tier) || 1) >= 2) {
+    return 'Gentle slow smooth camera drift across this 2D hand-drawn colorful comic illustration, subtle warm light shimmer and soft floating dust motes, calm still tableau, crisp ink linework, zero text.';
+  }
   let clean = String(originalPrompt || '').trim();
   clean = clean.replace(/\bAUDIO\s+TRACK\b[\s\S]*$/i, '').trim();
   clean = clean
-    .replace(/\b(furiously|angrily|violently|aggressively)\b/gi, 'tensely')
-    .replace(/\b(screaming|shouting|yelling|roaring|barking|snarling)\b/gi, 'glaring silently')
-    .replace(/\b(slamming|pounding|thudding|banging|smashing|crashing)\b/gi, 'pressing firmly')
-    .replace(/\b(gunshots?|gunfire|explosions?|exploding|bombing|blasts?)\b/gi, 'dramatic comic flash')
-    .replace(/\b(sirens?|alarms?)\b/gi, 'flashing indicator lights')
-    .replace(/\s+/g, ' ')
+    .replace(/\b(?:with\s+)?mouths?\s+(?:tightly\s+|firmly\s+)?(?:shut(?:\s+tight)?|closed)\b/gi, '')
+    .replace(/\b(?:silent|silently|muted|mute|no\s+sound\s+effects?|no\s+voices?|no\s+speech|no\s+dialogue|no\s+music|audio|sound\s+effects?)\b/gi, '')
+    .replace(/\bleaning\s+furiously\b/gi, 'standing steadily')
+    .replace(/\b(furiously|angrily|violently|aggressively|heavily|dramatically)\b/gi, 'calmly')
+    .replace(/\b(screaming|shouting|yelling|roaring|barking|snarling|glaring)\b/gi, 'standing calmly')
+    .replace(/\b(slamming|pounding|thudding|banging|smashing|crashing)\b/gi, 'standing steadily')
+    .replace(/\b(gunshots?|gunfire|explosions?|exploding|bombing|blasts?)\b/gi, 'soft light flash')
+    .replace(/\b(sirens?|alarms?)\b/gi, 'soft indicator glow')
+    .replace(/\s+([,;:.])/g, '$1')
+    .replace(/([,;:])\s*\1+/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[,\s;:.]+|[,\s;:]+$/g, '')
     .trim();
   if (!clean) {
-    clean = 'Subtle calm camera movement across the hand-drawn comic storytelling frame, zero text.';
+    return 'Gentle slow smooth camera pan across the 2D hand-drawn comic illustration, subtle ambient lighting shift, calm still atmosphere, crisp ink outlines, zero text.';
   }
-  return `${clean} Completely silent video clip: muted audio, no sound effects, no voices, no speech, no music, smooth calm camera motion.`;
+  if (!clean.endsWith('.')) clean += '.';
+  return `${clean} Gentle smooth slow camera pan across the 2D hand-drawn comic illustration, subtle ambient lighting shift, calm still atmosphere, crisp ink outlines, zero text.`;
 }
 
 export async function submitVideoForScene({

@@ -200,7 +200,7 @@
                 🚀 Phân Tích Kịch Bản &amp; Render 1 Thể Lần Lượt Tất Cả Cảnh Luôn
               </button>
               <button id="btnOpenAntigravityFromScript" class="btn btn-secondary btn-lg" type="button">
-                ✨ Phân Cảnh &amp; Chọn Giọng Kể Bằng Antigravity AI
+                ✨ AI Tự Phân Cảnh &amp; Chọn Giọng Kể Ngay (1 Click → Bước 2)
               </button>
             </div>
           </div>
@@ -525,44 +525,84 @@
     </div>
   </dialog>
 
-  <!-- Antigravity AI Director Bridge Modal -->
+  <!-- Antigravity AI Director 1-Click Setup & Bridge Modal -->
   <dialog id="antigravityDialog" class="modal">
     <div class="modal-head">
-      <h2>✨ Kết nối Antigravity AI Director</h2>
+      <h2>✨ AI Tự Phân Cảnh 1-Click (Antigravity CLI / Gemini API)</h2>
       <button type="button" class="btn btn-ghost btn-icon" data-close-dialog="antigravityDialog" aria-label="Đóng">✕</button>
     </div>
     <div class="modal-body stack">
       <div class="updater-box">
-        <small>Trạng thái cầu nối MCP &amp; Skill Antigravity</small>
+        <small>Trạng thái chạy tự động 1-Click (Dán kịch bản → Bấm nút → Vào thẳng Bước 2)</small>
         <strong id="agStatusHeadline">Đang kiểm tra...</strong>
         <span id="agStatusDetail" class="muted"></span>
       </div>
 
-      <div class="row-gap" style="flex-wrap:wrap">
-        <button id="btnInstallAntigravityBridge" type="button" class="btn btn-primary btn-sm">⚡ Tự động kết nối / Cài lại cầu nối Antigravity</button>
-        <button id="btnSyncFromAntigravity" type="button" class="btn btn-secondary btn-sm">🔄 Đồng bộ ngay từ Antigravity</button>
+      <div>
+        <label for="agProviderSelect">Bộ não AI chạy tự động khi bấm nút ở Bước 1</label>
+        <select id="agProviderSelect" class="select">
+          <option value="auto">Tự động chọn (Ưu tiên nhanh nhất)</option>
+          <option value="agy">Antigravity CLI (agy — Dùng tài khoản Antigravity, không cần API Key)</option>
+          <option value="gemini">Gemini API trực tiếp (Siêu nhanh 5–15 giây)</option>
+        </select>
       </div>
 
-      <div>
+      <div class="updater-box stack" style="gap:8px">
         <div class="label-row">
-          <label for="agPromptTemplate">Lệnh gửi sang khung chat Antigravity (đã gắn sẵn kịch bản hiện tại)</label>
-          <button id="btnCopyAgPrompt" type="button" class="btn btn-accent btn-sm">📋 Copy lệnh gửi Antigravity</button>
+          <strong>Cách 1 · Antigravity CLI (<code>agy</code>) — Không cần API Key</strong>
+          <span id="agCliBadge" class="badge">Đang kiểm tra</span>
         </div>
-        <textarea id="agPromptTemplate" class="textarea textarea-sm" readonly style="min-height:115px"></textarea>
-        <p class="hint" style="margin-top:4px">Chỉ cần dán lệnh này (hoặc gõ ý tưởng bất kỳ) vào Antigravity — AI sẽ tự chọn giọng kể, chia cảnh 4s/6s/8s, viết khung cảnh, hoạt cảnh, SFX-only rồi <strong>bắn thẳng vào app này</strong>.</p>
+        <span id="agCliDetail" class="muted">Dùng trực tiếp tài khoản Antigravity bạn đang đăng nhập (chỉ cần đăng nhập 1 lần duy nhất).</span>
+        <div class="row-gap" style="flex-wrap:wrap">
+          <button id="btnInstallAgyCli" type="button" class="btn btn-secondary btn-sm">⬇ Cài Antigravity CLI (agy)</button>
+          <button id="btnLoginAgyCli" type="button" class="btn btn-primary btn-sm">🔑 Đăng nhập agy (1 lần)</button>
+        </div>
       </div>
+
+      <div class="updater-box stack" style="gap:8px">
+        <div class="label-row">
+          <strong>Cách 2 · Gemini API Key trực tiếp — Siêu nhanh 10 giây</strong>
+          <a href="https://aistudio.google.com/app/api-keys" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Lấy Key miễn phí ↗</a>
+        </div>
+        <div class="form-grid-2">
+          <div>
+            <label for="agGeminiKeyInput">Gemini API Key (lưu bảo mật cục bộ trên máy)</label>
+            <input id="agGeminiKeyInput" type="password" class="input" placeholder="AIza... (để trống nếu giữ nguyên)" autocomplete="off" />
+          </div>
+          <div>
+            <label for="agGeminiModelSelect">Model Gemini</label>
+            <select id="agGeminiModelSelect" class="select">
+              <option value="gemini-helium">gemini-helium (Nhanh &amp; chuẩn - Khuyên dùng)</option>
+              <option value="gemini-4-neon">gemini-4-neon (Suy luận sắc nét)</option>
+              <option value="gemini-4-carbon">gemini-4-carbon (Mạnh nhất cho kịch bản dài)</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Nhanh &amp; tiết kiệm)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="row-gap" style="flex-wrap:wrap;justify-content:space-between">
+        <button id="btnSaveAgConfig" type="button" class="btn btn-secondary btn-sm">💾 Lưu cấu hình</button>
+        <button id="btnSaveAgConfigAndRun" type="button" class="btn btn-primary btn-sm">✨ Lưu &amp; Chạy AI Phân Cảnh Ngay</button>
+      </div>
+
+      <div id="agFeedback" class="scene-notice" hidden></div>
 
       <details class="prompt-details">
-        <summary>📥 Dán JSON phân cảnh từ Antigravity (phương án dự phòng khi copy tay)</summary>
+        <summary>🔌 Tuỳ chọn nâng cao: Cầu nối MCP Chat / Copy lệnh / Nhập JSON tay</summary>
         <div class="stack" style="margin-top:8px">
+          <div class="row-gap" style="flex-wrap:wrap">
+            <button id="btnInstallAntigravityBridge" type="button" class="btn btn-secondary btn-sm">⚡ Cài lại cầu nối MCP</button>
+            <button id="btnSyncFromAntigravity" type="button" class="btn btn-secondary btn-sm">🔄 Đồng bộ ngay</button>
+            <button id="btnCopyAgPrompt" type="button" class="btn btn-accent btn-sm">📋 Copy lệnh</button>
+          </div>
+          <textarea id="agPromptTemplate" class="textarea textarea-sm" readonly style="min-height:95px"></textarea>
           <textarea id="agJsonImportInput" class="textarea textarea-sm" placeholder='{"name":"Tên dự án","language":"ko","voiceId":"Chang wook","scenes":[{"narrationText":"...","sceneSetting":"...","sceneAction":"...","sfxPrompt":"..."}]}'></textarea>
           <div class="row-end">
-            <button id="btnImportAgJson" type="button" class="btn btn-secondary btn-sm">Nhập vào dự án</button>
+            <button id="btnImportAgJson" type="button" class="btn btn-secondary btn-sm">Nhập JSON vào dự án</button>
           </div>
         </div>
       </details>
-
-      <div id="agFeedback" class="scene-notice" hidden></div>
     </div>
   </dialog>
 

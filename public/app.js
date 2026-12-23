@@ -1579,11 +1579,26 @@ async function pollJob() {
     }
 
     if (job.status === 'done') {
-      showToast(job.message || 'Tác vụ hoàn tất!', 'ok', 6000);
-      renderMasterOutput();
+      if (job.type === 'ai_direct') {
+        renderProject();
+        if (state.projects.length) recordProjectsSnapshot(state.projects);
+        switchTab('storyboard');
+        const info = job.result || {};
+        showToast(
+          `✨ AI đã phân xong ${info.sceneCount || state.project?.scenes?.length || 0} cảnh${info.voiceName ? ` · giọng ${info.voiceName}` : ''} — sẵn sàng bấm Render 1 Thể!`,
+          'ok',
+          6500,
+        );
+      } else {
+        showToast(job.message || 'Tác vụ hoàn tất!', 'ok', 6000);
+        renderMasterOutput();
+      }
       updateTabCounters();
     } else if (job.status === 'failed') {
-      showToast(job.error || job.message || 'Tác vụ thất bại.', 'error', 7000);
+      showToast(job.error || job.message || 'Tác vụ thất bại.', 'error', 7500);
+      if (job.errorCode === 'NEED_AGY_LOGIN' || job.errorCode === 'AI_NOT_CONFIGURED') {
+        openAntigravityModal({ feedback: `⚠ ${job.error || job.message}` });
+      }
     } else {
       showToast('Đã dừng tác vụ.', 'info');
     }
@@ -1778,22 +1793,115 @@ async function refreshAntigravityStatus({ silent = false } = {}) {
     const dot = $('agDot');
     const headline = $('agStatusHeadline');
     const detail = $('agStatusDetail');
-    if (dot) dot.className = `dot ${st.connected ? 'ok' : 'err'}`;
-    if ($('agPillText')) $('agPillText').textContent = st.connected ? '✨ Antigravity: Đã nối' : '✨ Nối Antigravity';
+    const ready = Boolean(st.readyForOneClick);
+    const agy = st.agy || {};
+    const cfg = st.aiConfig || {};
+
+    if (dot) dot.className = `dot ${ready ? 'ok' : 'err'}`;
+    if ($('agPillText')) {
+      $('agPillText').textContent = ready
+        ? cfg.hasGeminiApiKey && cfg.provider !== 'agy'
+          ? '✨ AI 1-Click: Gemini'
+          : '✨ AI 1-Click: agy'
+        : '✨ Cài AI 1-Click';
+    }
     if (headline) {
-      headline.textContent = st.connected
-        ? '✓ Đã kết nối sẵn với Antigravity (MCP + Skill)'
-        : 'Chưa hoàn tất cài đặt cầu nối Antigravity';
+      if (ready) {
+        const modeTxt =
+          cfg.hasGeminiApiKey && (cfg.provider === 'gemini' || cfg.provider === 'auto')
+            ? `Gemini API (${cfg.geminiModel})`
+            : `Antigravity CLI (agy ${agy.version || ''})`;
+        headline.textContent = `✓ Sẵn sàng chạy tự động 1-Click bằng ${modeTxt}`;
+      } else {
+        headline.textContent = 'Chưa cấu hình AI 1-Click (chỉ cần cài 1 lần duy nhất)';
+      }
     }
     if (detail) {
-      detail.textContent = st.connected
-        ? `MCP: ${st.mcpConfigPath} · Dữ liệu: ${st.dataDir}`
-        : `Thiếu: ${!st.mcpConfigured ? 'MCP config ' : ''}${!st.skillInstalled ? 'Skill SKILL.md' : ''}`.trim();
+      const parts = [];
+      if (agy.installed) parts.push(`agy: Đã cài (${agy.version || 'OK'})`);
+      else parts.push('agy: Chưa cài');
+      if (cfg.hasGeminiApiKey) parts.push(`Gemini Key: ${cfg.geminiApiKeyMasked || 'Đã lưu'}`);
+      else parts.push('Gemini Key: Chưa nhập');
+      detail.textContent = parts.join(' · ');
+    }
+    if ($('agProviderSelect') && cfg.provider) $('agProviderSelect').value = cfg.provider;
+    if ($('agGeminiModelSelect') && cfg.geminiModel) $('agGeminiModelSelect').value = cfg.geminiModel;
+    if ($('agGeminiKeyInput')) {
+      $('agGeminiKeyInput').placeholder = cfg.hasGeminiApiKey
+        ? `Đã lưu (${cfg.geminiApiKeyMasked}) — để trống nếu giữ nguyên`
+        : 'AIza... (từ Google AI Studio)';
+    }
+    if ($('agCliBadge')) {
+      $('agCliBadge').textContent = agy.installed ? `Đã cài ${agy.version || ''}`.trim() : 'Chưa cài';
+      $('agCliBadge').className = `badge ${agy.installed ? 'badge-success' : 'badge-warn'}`;
+    }
+    if ($('agCliDetail')) {
+      $('agCliDetail').textContent = agy.installed
+        ? `Đường dẫn: ${agy.binPath} — bấm "Đăng nhập agy" 1 lần nếu chưa đăng nhập.`
+        : 'Bấm "Cài Antigravity CLI (agy)" để dùng tài khoản Antigravity (không cần API key).';
     }
     return st;
   } catch (err) {
     if (!silent && $('agStatusHeadline')) $('agStatusHeadline').textContent = `Không kiểm tra được: ${err.message}`;
     return null;
+  }
+}
+
+async function saveAntigravityConfigFromUI() {
+  const payload = {
+    provider: $('agProviderSelect')?.value || 'auto',
+    geminiModel: $('agGeminiModelSelect')?.value || 'gemini-helium',
+  };
+  const keyVal = ($('agGeminiKeyInput')?.value || '').trim();
+  if (keyVal) payload.geminiApiKey = keyVal;
+  const res = await api('/api/antigravity/config', { method: 'POST', body: JSON.stringify(payload) });
+  if ($('agGeminiKeyInput')) $('agGeminiKeyInput').value = '';
+  await refreshAntigravityStatus({ silent: true });
+  return res;
+}
+
+async function runOneClickAiDirect() {
+  if (!state.project) return;
+  const scriptText = ($('scriptTextarea')?.value || '').trim();
+  if (!scriptText) {
+    showToast('Hãy dán kịch bản vào ô kịch bản trước khi bấm AI phân cảnh!', 'error', 4200);
+    $('scriptTextarea')?.focus();
+    return;
+  }
+  if ((state.project.scenes || []).some((s) => s.videos?.length > 0)) {
+    const ok = confirm(
+      'Dự án hiện đã có video đã render. AI sẽ phân lại kịch bản và giữ lại ảnh/video của các cảnh trùng thứ tự cũ. Tiếp tục?',
+    );
+    if (!ok) return;
+  }
+
+  const btn = $('btnOpenAntigravityFromScript');
+  if (btn) btn.disabled = true;
+  try {
+    const settings = collectSettingsFromUI();
+    const res = await fetch(`/api/projects/${encodeURIComponent(state.project.id)}/jobs/ai-direct`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scriptText, settings }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (data.code === 'AI_NOT_CONFIGURED') {
+        await openAntigravityModal({ feedback: `⚠ ${data.error}` });
+        return;
+      }
+      throw new Error(data.error || `Lỗi HTTP ${res.status}`);
+    }
+    if (data.job) {
+      state.activeJobId = data.job.id;
+      showJobBanner(data.job);
+      pollJob();
+      showToast('✨ AI đang tự phân cảnh, viết hoạt cảnh/SFX & chọn giọng kể... Xong sẽ tự mở Bước 2!', 'ok', 5000);
+    }
+  } catch (err) {
+    showToast(err.message, 'error', 6500);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -1870,9 +1978,12 @@ function startExternalSyncPolling() {
   state.externalSyncTimer = setInterval(() => pollExternalProjectSync({ manual: false }), 4000);
 }
 
-async function openAntigravityModal() {
+async function openAntigravityModal({ feedback = '' } = {}) {
   if ($('agPromptTemplate')) $('agPromptTemplate').value = buildAntigravityPromptText();
-  if ($('agFeedback')) $('agFeedback').hidden = true;
+  if ($('agFeedback')) {
+    $('agFeedback').hidden = !feedback;
+    $('agFeedback').textContent = feedback || '';
+  }
   $('antigravityDialog').showModal();
   await refreshAntigravityStatus({ silent: false });
 }
@@ -1945,8 +2056,79 @@ async function init() {
     $('updaterDialog').showModal();
     await checkUpdates({ silent: false });
   };
-  if ($('btnOpenAntigravity')) $('btnOpenAntigravity').onclick = openAntigravityModal;
-  if ($('btnOpenAntigravityFromScript')) $('btnOpenAntigravityFromScript').onclick = openAntigravityModal;
+  if ($('btnOpenAntigravity')) $('btnOpenAntigravity').onclick = () => openAntigravityModal();
+  if ($('btnOpenAntigravityFromScript')) $('btnOpenAntigravityFromScript').onclick = runOneClickAiDirect;
+  if ($('btnInstallAgyCli')) {
+    $('btnInstallAgyCli').onclick = async () => {
+      const btn = $('btnInstallAgyCli');
+      const fb = $('agFeedback');
+      btn.disabled = true;
+      if (fb) {
+        fb.hidden = false;
+        fb.textContent = '⏳ Đang cài Antigravity CLI (agy) chính thức... vui lòng chờ 20–40 giây.';
+      }
+      try {
+        await api('/api/antigravity/install-agy', { method: 'POST' });
+        await refreshAntigravityStatus({ silent: false });
+        if (fb) fb.textContent = '✓ Đã cài xong Antigravity CLI (agy)! Bấm "🔑 Đăng nhập agy (1 lần)" để kích hoạt.';
+        showToast('Đã cài xong Antigravity CLI (agy)!', 'ok', 4500);
+      } catch (err) {
+        if (fb) fb.textContent = `⚠ ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+  if ($('btnLoginAgyCli')) {
+    $('btnLoginAgyCli').onclick = async () => {
+      const fb = $('agFeedback');
+      try {
+        await api('/api/antigravity/login-agy', { method: 'POST' });
+        if (fb) {
+          fb.hidden = false;
+          fb.textContent = 'Đã mở cửa sổ PowerShell đăng nhập agy. Hãy đăng nhập Google/Antigravity xong rồi quay lại bấm "✨ Lưu & Chạy AI Phân Cảnh Ngay"!';
+        }
+      } catch (err) {
+        if (fb) {
+          fb.hidden = false;
+          fb.textContent = `⚠ ${err.message}`;
+        }
+      }
+    };
+  }
+  if ($('btnSaveAgConfig')) {
+    $('btnSaveAgConfig').onclick = async () => {
+      const fb = $('agFeedback');
+      try {
+        await saveAntigravityConfigFromUI();
+        if (fb) {
+          fb.hidden = false;
+          fb.textContent = '✓ Đã lưu cấu hình AI 1-Click!';
+        }
+        showToast('Đã lưu cấu hình AI 1-Click!', 'ok', 3000);
+      } catch (err) {
+        if (fb) {
+          fb.hidden = false;
+          fb.textContent = `⚠ ${err.message}`;
+        }
+      }
+    };
+  }
+  if ($('btnSaveAgConfigAndRun')) {
+    $('btnSaveAgConfigAndRun').onclick = async () => {
+      try {
+        await saveAntigravityConfigFromUI();
+        $('antigravityDialog').close();
+        await runOneClickAiDirect();
+      } catch (err) {
+        const fb = $('agFeedback');
+        if (fb) {
+          fb.hidden = false;
+          fb.textContent = `⚠ ${err.message}`;
+        }
+      }
+    };
+  }
   if ($('btnInstallAntigravityBridge')) {
     $('btnInstallAntigravityBridge').onclick = async () => {
       const btn = $('btnInstallAntigravityBridge');

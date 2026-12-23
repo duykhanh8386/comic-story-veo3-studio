@@ -53,6 +53,14 @@ import {
   installAntigravityBridge,
   updateAiDirectedScenes,
 } from './studio/ai-director-bridge.mjs';
+import {
+  getAiDirectorConfig,
+  getAgyStatus,
+  installAgyCli,
+  openAgyLoginTerminal,
+  runAutoAiDirector,
+  saveAiDirectorConfig,
+} from './studio/ai-director-runner.mjs';
 import { translateTextsBatch } from './studio/translator.mjs';
 import { assembleStoryMasterVideo, upscaleExistingMasterVideo } from './studio/video-assembler.mjs';
 import { applyLatestUpdate, checkLatestUpdate, getLocalVersionInfo } from './updater.mjs';
@@ -871,12 +879,122 @@ function buildApp() {
     res.json({ ok: true });
   });
 
-  // Antigravity AI Director Bridge (MCP + Global Skill + Direct JSON Import)
+  // Antigravity AI Director Bridge (1-Click agy CLI / Gemini API + MCP + Global Skill + Direct JSON Import)
   app.get('/api/antigravity/status', (_req, res) => {
     try {
-      res.json({ ok: true, ...getAntigravityBridgeStatus() });
+      const bridge = getAntigravityBridgeStatus();
+      const aiConfig = getAiDirectorConfig({ maskSecret: true });
+      const agy = getAgyStatus();
+      res.json({
+        ok: true,
+        ...bridge,
+        aiConfig,
+        agy,
+        readyForOneClick: Boolean(aiConfig.hasGeminiApiKey || agy.installed),
+      });
     } catch (err) {
       res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/antigravity/config', (req, res) => {
+    try {
+      const aiConfig = saveAiDirectorConfig(req.body || {});
+      const agy = getAgyStatus();
+      res.json({
+        ok: true,
+        aiConfig,
+        agy,
+        readyForOneClick: Boolean(aiConfig.hasGeminiApiKey || agy.installed),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/antigravity/install-agy', async (_req, res) => {
+    try {
+      const agy = await installAgyCli();
+      const aiConfig = getAiDirectorConfig({ maskSecret: true });
+      res.json({
+        ok: true,
+        agy,
+        aiConfig,
+        readyForOneClick: Boolean(aiConfig.hasGeminiApiKey || agy.installed),
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/antigravity/login-agy', (_req, res) => {
+    try {
+      const out = openAgyLoginTerminal();
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      res.status(err.status || 400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/projects/:id/jobs/ai-direct', (req, res) => {
+    try {
+      const p = getProject(req.params.id);
+      const scriptText = String(req.body?.scriptText ?? p.scriptText ?? '').trim();
+      if (!scriptText) {
+        return res.status(400).json({ ok: false, error: 'Kịch bản đang trống. Hãy dán kịch bản vào ô trước khi bấm.' });
+      }
+      const cfg = getAiDirectorConfig({ maskSecret: false });
+      const agy = getAgyStatus();
+      const canRunGemini = cfg.hasGeminiApiKey && (cfg.provider === 'gemini' || cfg.provider === 'auto');
+      const canRunAgy = agy.installed && (cfg.provider === 'agy' || cfg.provider === 'auto');
+      if (!canRunGemini && !canRunAgy) {
+        return res.status(400).json({
+          ok: false,
+          code: 'AI_NOT_CONFIGURED',
+          error: 'Chưa cấu hình AI 1-Click. Hãy cài/đăng nhập Antigravity CLI (agy) hoặc nhập Gemini API Key (1 lần duy nhất).',
+        });
+      }
+
+      const settings = req.body?.settings && typeof req.body.settings === 'object' ? req.body.settings : p.settings;
+      const job = jobStore.create({ projectId: p.id, type: 'ai_direct', total: 100 });
+      job.progress = 8;
+      jobStore.pushLog(job, 'Đang khởi động AI Director tự động phân cảnh & chọn giọng kể...');
+      res.status(202).json({ job: jobStore.publicView(job) });
+
+      runAutoAiDirector({
+        projectId: p.id,
+        scriptText,
+        settings,
+        signal: job._controller.signal,
+        onProgress: ({ message, progress }) => {
+          if (message) jobStore.pushLog(job, message);
+          if (typeof progress === 'number') job.progress = progress;
+        },
+      })
+        .then((result) => {
+          job.status = 'done';
+          job.progress = 100;
+          job.result = {
+            projectId: result.project.id,
+            sceneCount: result.sceneCount,
+            voiceName: result.chosenVoice?.name || '',
+            effectiveLang: result.effectiveLang,
+            pacingWarningsCount: result.pacingWarnings?.length || 0,
+            engine: result.engine,
+          };
+          jobStore.pushLog(
+            job,
+            `✨ AI đã phân xong ${result.sceneCount} cảnh · giọng ${result.chosenVoice?.name || result.effectiveLang}!`,
+          );
+        })
+        .catch((err) => {
+          job.status = err?.name === 'AbortError' ? 'cancelled' : 'failed';
+          job.error = err?.name === 'AbortError' ? null : err.message;
+          job.errorCode = err?.code || null;
+          jobStore.pushLog(job, err?.name === 'AbortError' ? 'Đã dừng.' : `Lỗi AI phân cảnh: ${err.message}`);
+        });
+    } catch (err) {
+      res.status(err.status || 400).json({ ok: false, error: err.message });
     }
   });
 

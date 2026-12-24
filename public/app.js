@@ -1169,7 +1169,7 @@ function bindSafeRewriteButtons(rootEl) {
         state.project = res.project;
         const updated = (state.project?.scenes || []).find((s) => s.id === sceneId);
         updateSceneCardDirectorDOM(btn.closest('.scene-card'), updated);
-        showToast('Đã đổi sang góc máy an toàn & xếp hàng render lại cả Ảnh + Video!', 'ok', 4200);
+        showToast('Đã đổi góc máy an toàn, tách sang dự án Flow mới & xếp hàng render lại Ảnh + Video!', 'ok', 4200);
         await enqueueScenes({ mode: 'one_shot', sceneIds: [sceneId], onlyPending: false });
       } catch (err) {
         showToast(err.message, 'error');
@@ -2375,6 +2375,25 @@ async function init() {
       showToast(err.message, 'error');
     }
   };
+
+  if ($('btnResetFlowProject')) {
+    $('btnResetFlowProject').onclick = async () => {
+      if (!state.project) return;
+      const btn = $('btnResetFlowProject');
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/reset-flow-project`, {
+          method: 'POST',
+        });
+        state.project = res.project;
+        showToast('Đã tách sang dự án Google Flow mới! Lần bấm Render tiếp theo sẽ tự tạo workspace Flow trống (giữ nguyên toàn bộ cảnh đã xong).', 'ok', 5000);
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
 
   $('btnAddScene').onclick = async () => {
     if (!state.project) return;

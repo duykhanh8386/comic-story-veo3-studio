@@ -326,6 +326,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
         reuseExistingKeyframes: Boolean(onlyPending && validMode === 'one_shot'),
         audioFallbackAttempt: prevAudioFiltered ? 1 : 0,
         safetyFallbackAttempt: 0,
+        forceNewFlowProject: false,
         videoPromptOverride: prevAudioFiltered ? buildSilentFallbackVideoPrompt(scene.videoPrompt, 1) : '',
         preferAlternateKeyframe: false,
         status: 'queued',
@@ -440,6 +441,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
   function requeueForSafeVideoFallback(task, sceneOrder, originalVideoPrompt) {
     task.safetyFallbackAttempt = (Number(task.safetyFallbackAttempt) || 0) + 1;
     task.mode = 'videos';
+    task.forceNewFlowProject = true;
     task.videoPromptOverride = buildSafeEditorialVideoPrompt(originalVideoPrompt);
     task.preferAlternateKeyframe = true;
     task._controller = new AbortController();
@@ -450,7 +452,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
       progress: 12,
       finishedAt: null,
       error: null,
-      message: `Cảnh ${sceneOrder}: Flow lọc an toàn nội dung → Tự động thử lại bằng prompt tư liệu an toàn...`,
+      message: `Cảnh ${sceneOrder}: Flow lọc an toàn nội dung → Tự động tạo dự án Flow mới & gửi lại bằng prompt tư liệu an toàn...`,
     });
     try {
       mutateProject(task.projectId, (proj) => {
@@ -458,7 +460,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
         if (s) {
           s.status = s.videos?.length ? 'video_ready' : s.keyframeImages?.length ? 'image_ready' : 'draft';
           s.lastError = null;
-          s.notice = 'Flow lọc an toàn nội dung — Đang tự động thử lại bằng prompt tư liệu an toàn.';
+          s.notice = 'Flow lọc an toàn nội dung — Đang tự động tạo dự án Flow mới & thử lại bằng prompt tư liệu an toàn.';
         }
       });
     } catch {
@@ -540,7 +542,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
     }
   }
 
-  async function ensureSessionForProject(project, signal, onProgress) {
+  async function ensureSessionForProject(project, signal, onProgress, { forceNewFlowProject = false } = {}) {
     const desiredAccountId = String(project.settings?.accountId || '');
     if (sessionWorker && sessionAccountId !== desiredAccountId && desiredAccountId) {
       if (inFlightPolls.size > 0) {
@@ -557,7 +559,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
 
     const ensured = await ensureFlowTabAndProject(
       sessionWorker.session || sessionWorker.browser,
-      project.flowProjectId || '',
+      forceNewFlowProject ? '' : (project.flowProjectId || ''),
       project.name,
       signal,
       onProgress,
@@ -813,9 +815,16 @@ export function createRenderQueue({ resolveReferenceItems }) {
       message: `Cảnh ${liveScene.order}: Đang chuẩn bị trên tab Flow dùng chung...`,
     });
 
-    const { page, flowProjectId, account } = await ensureSessionForProject(project, signal, ({ message }) => {
-      setTaskState(task, { message });
-    });
+    const shouldCreateNewFlow = Boolean(task.forceNewFlowProject);
+    task.forceNewFlowProject = false;
+    const { page, flowProjectId, account } = await ensureSessionForProject(
+      project,
+      signal,
+      ({ message }) => {
+        setTaskState(task, { message });
+      },
+      { forceNewFlowProject: shouldCreateNewFlow },
+    );
 
     try {
       // Step 1: Keyframes (always for 'keyframes' or 'one_shot', OR automatic fallback for 'videos' when no keyframe exists!)

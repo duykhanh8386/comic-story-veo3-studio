@@ -570,7 +570,8 @@ function buildApp() {
           scene.videoPrompt = safe.videoPrompt;
           scene.lastError = null;
           scene.status = 'draft';
-          scene.notice = 'Đã chuyển sang góc máy tư liệu an toàn (tránh mép cao / yếu tố nhạy cảm).';
+          scene.notice = 'Đã chuyển sang góc máy tư liệu an toàn & tách sang dự án Flow mới.';
+          p.flowProjectId = '';
         } else if (req.body?.reimagine === true) {
           reimagineSingleScene(scene, p.scenes, p.settings);
         } else if (req.body?.rebuildPrompts === true || (touchedAutoSync && !manualPromptEdit)) {
@@ -578,6 +579,18 @@ function buildApp() {
           scene.imagePrompt = prompts.imagePrompt;
           scene.videoPrompt = prompts.videoPrompt;
         }
+        return p;
+      });
+      res.json({ ok: true, project });
+    } catch (err) {
+      res.status(err.status || 400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/projects/:id/reset-flow-project', (req, res) => {
+    try {
+      const project = updateProject(req.params.id, (p) => {
+        p.flowProjectId = '';
         return p;
       });
       res.json({ ok: true, project });

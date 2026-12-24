@@ -935,9 +935,12 @@ function syncScenesDOM() {
 
     const alertsEl = card.querySelector('[data-role="scene-alerts"]');
     if (alertsEl) {
-      alertsEl.innerHTML =
-        `${scene.notice ? `<div class="scene-notice">ℹ️ ${escapeHtml(scene.notice)}</div>` : ''}` +
-        `${scene.lastError ? `<div class="scene-error">⚠ ${escapeHtml(scene.lastError)}</div>` : ''}`;
+      const nextAlertSig = `${scene.notice || ''}|${scene.lastError || ''}`;
+      if (alertsEl.dataset.sig !== nextAlertSig) {
+        alertsEl.dataset.sig = nextAlertSig;
+        alertsEl.innerHTML = buildSceneAlertsHtml(scene);
+        bindSafeRewriteButtons(alertsEl);
+      }
     }
 
     const imgCount = card.querySelector('[data-role="img-count"]');
@@ -1066,9 +1069,8 @@ function renderScenes() {
                 <textarea class="textarea textarea-sm" data-field="videoPrompt" data-scene="${scene.id}">${escapeHtml(scene.videoPrompt)}</textarea>
               </details>
 
-              <div data-role="scene-alerts">
-                ${scene.notice ? `<div class="scene-notice">ℹ️ ${escapeHtml(scene.notice)}</div>` : ''}
-                ${scene.lastError ? `<div class="scene-error">⚠ ${escapeHtml(scene.lastError)}</div>` : ''}
+              <div data-role="scene-alerts" data-sig="${escapeHtml(`${scene.notice || ''}|${scene.lastError || ''}`)}">
+                ${buildSceneAlertsHtml(scene)}
               </div>
             </div>
 
@@ -1140,7 +1142,45 @@ function updateSceneCardDirectorDOM(card, scene) {
   }
 }
 
+function isSafetyFilterMessage(msg) {
+  return /bộ lọc an toàn nội dung|UNSAFE_GENERATION|DANGER_FILTER|PROMINENT_PEOPLE|IP_INPUT_IMAGE/i.test(String(msg || ''));
+}
+
+function buildSceneAlertsHtml(scene) {
+  const noticeHtml = scene.notice ? `<div class="scene-notice">ℹ️ ${escapeHtml(scene.notice)}</div>` : '';
+  if (!scene.lastError) return noticeHtml;
+  const actionHtml = isSafetyFilterMessage(scene.lastError)
+    ? `<div style="margin-top:6px"><button type="button" class="btn btn-sm btn-primary" data-safe-rewrite-render="${escapeHtml(scene.id)}">🛡️ Đổi góc máy an toàn &amp; Render lại (Ảnh + Video)</button></div>`
+    : '';
+  return `${noticeHtml}<div class="scene-error">⚠ ${escapeHtml(scene.lastError)}${actionHtml}</div>`;
+}
+
+function bindSafeRewriteButtons(rootEl) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll('[data-safe-rewrite-render]').forEach((btn) => {
+    btn.onclick = async () => {
+      const sceneId = btn.dataset.safeRewriteRender;
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(state.project.id)}/scenes/${encodeURIComponent(sceneId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ safeRewrite: true }),
+        });
+        state.project = res.project;
+        const updated = (state.project?.scenes || []).find((s) => s.id === sceneId);
+        updateSceneCardDirectorDOM(btn.closest('.scene-card'), updated);
+        showToast('Đã đổi sang góc máy an toàn & xếp hàng render lại cả Ảnh + Video!', 'ok', 4200);
+        await enqueueScenes({ mode: 'one_shot', sceneIds: [sceneId], onlyPending: false });
+      } catch (err) {
+        showToast(err.message, 'error');
+        btn.disabled = false;
+      }
+    };
+  });
+}
+
 function bindSceneEvents(container) {
+  bindSafeRewriteButtons(container);
   container.querySelectorAll('textarea[data-field="narrationText"]').forEach((ta) => {
     ta.addEventListener('input', () => {
       const card = ta.closest('.scene-card');

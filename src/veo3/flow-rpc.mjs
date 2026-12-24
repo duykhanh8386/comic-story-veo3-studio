@@ -151,6 +151,19 @@ export function isAudioFilteredError(err) {
   return /PUBLIC_ERROR_AUDIO_FILTERED/i.test(text);
 }
 
+export function isContentSafetyError(err) {
+  if (!err) return false;
+  if (
+    err?.code === 'content_safety' ||
+    err?.failureReason === 'PUBLIC_ERROR_UNSAFE_GENERATION' ||
+    err?.failureReason === 'PUBLIC_ERROR_DANGER_FILTER'
+  ) {
+    return true;
+  }
+  const text = `${err?.message || ''} ${err?.responseBody || ''}`;
+  return /PUBLIC_ERROR_UNSAFE_GENERATION|PUBLIC_ERROR_DANGER_FILTER|bộ lọc an toàn nội dung/i.test(text);
+}
+
 export function formatFlowError(status, responseBody, modelLabel = '', isVideo = false) {
   const reason = extractErrorReason(responseBody).toUpperCase();
   if (reason === 'PUBLIC_ERROR_PROMINENT_PEOPLE_FILTER_FAILED') {

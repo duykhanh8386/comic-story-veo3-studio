@@ -1430,6 +1430,65 @@ export async function generateKeyframesForScene({
   return { images, notice };
 }
 
+export function buildSafeEditorialVideoPrompt(originalPrompt) {
+  let clean = String(originalPrompt || '').trim();
+  clean = clean.replace(/\bAUDIO\s+TRACK\b[\s\S]*$/i, '').trim();
+  clean = clean
+    .replace(/\b(?:with\s+)?mouths?\s+(?:tightly\s+|firmly\s+)?(?:shut(?:\s+tight)?|closed)\b/gi, '')
+    .replace(/\b(?:silent|silently|muted|mute|no\s+sound\s+effects?|no\s+voices?|no\s+speech|no\s+dialogue|no\s+music|audio|sound\s+effects?)\b/gi, '')
+    .replace(/\b(?:peering|looking)\s+straight\s+down\b/gi, 'observing calmly from flat ground')
+    .replace(/\btilts?\s+steeply\s+downward\b/gi, 'pans gently horizontally')
+    .replace(/\bleans?\s+over(?:\s+slightly)?\b/gi, 'stands peacefully')
+    .replace(/\b(?:chain-link|rusted\s+fencing|dead-end\s+railing|dead-end|railing|barbed\s+wire|fencing)\b/gi, 'open scenic path')
+    .replace(/\b(?:broken|stranded|unfinished)\b/gi, 'historic weathered')
+    .replace(/\b(?:slap|slapping)\b/gi, 'rippling')
+    .replace(/\b(?:wistful|furiously|angrily|violently|aggressively|ominous)\b/gi, 'thoughtful')
+    .replace(/\b(?:blood|bleeding|weapon|weapons|gun|guns|gunshot|gunfire|knife|corpse|dead\s+body|suicide|jump|jumping|falling|fall|explosion|exploding|bomb|bombing|battle|shooting)\b/gi, 'archival detail')
+    .replace(/\s+([,;:.])/g, '$1')
+    .replace(/([,;:])\s*\1+/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[,\s;:.]+|[,\s;:]+$/g, '')
+    .trim();
+  if (!clean) {
+    return 'Calm eye-level horizontal slow camera pan across the sunlit 2D hand-drawn colorful comic illustration, peaceful documentary storybook atmosphere, crisp ink outlines, zero text.';
+  }
+  if (!clean.endsWith('.')) clean += '.';
+  return `${clean} Calm eye-level horizontal slow camera pan across the sunlit 2D hand-drawn colorful comic illustration, peaceful documentary storybook atmosphere, crisp ink outlines, zero text.`;
+}
+
+export function buildSafeEditorialSceneRewrite(scene = {}, settings = {}) {
+  const aspect = settings.aspectRatio === '9:16' ? '9:16' : '16:9';
+  const side = scene.narratorSide === 'left' ? 'bottom-left' : 'bottom-right';
+  const contextText = [scene.narrationText, scene.sceneSetting, scene.sceneAction, scene.imagePrompt]
+    .filter(Boolean)
+    .join(' ');
+
+  if (/cầu|sông|교각|다리|임진|강|bridge|river|border|분단|울타리/iu.test(contextText)) {
+    return {
+      sceneSetting: 'Toàn cảnh bờ sông yên bình nhìn ngang từ mặt đất bằng phẳng, dãy trụ đá lịch sử cổ kính giữa dòng nước trong xanh dưới ánh nắng dịu vẽ tay truyện tranh.',
+      sceneAction: `Máy quay lia ngang êm dịu dọc theo bờ sông phẳng rộng với hàng trụ cầu lịch sử phía xa; Mori đứng an toàn trên bãi cỏ bằng phẳng ở góc ${side === 'bottom-left' ? 'trái' : 'phải'} quan sát.`,
+      imagePrompt: `Eye-level wide ${aspect} 2D hand-drawn colorful comic landscape illustration, bold black ink outlines and warm storybook cel shading: seen from a flat grassy riverbank looking horizontally across historic stone bridge pillars resting calmly in clear sunlit river water beneath drifting white clouds and distant green hills. Cute 3D paper-cut blue chibi mascot Mori stands safely on flat grass at the ${side} corner looking thoughtful. Warm peaceful documentary atmosphere, zero text, no speech bubbles, no watermarks.`,
+      videoPrompt: `Gentle horizontal camera pan at eye level across the calm sunlit 2D hand-drawn comic riverbank and historic stone pillars in soft water ripples while cute 3D paper-cut blue chibi mascot Mori stands peacefully on flat grass at the ${side} corner, crisp ink outlines, zero text.`,
+    };
+  }
+
+  if (/chiến tranh|quân|tướng|lính|trận|전쟁|군|장군|사령관|부대|작전|military|general|army|war|soldier/iu.test(contextText)) {
+    return {
+      sceneSetting: 'Phòng tư liệu lịch sử ấm áp vẽ tay truyện tranh với bản đồ giấy trải phẳng trên bàn gỗ, la bàn đồng và các ghim đánh dấu sắc màu.',
+      sceneAction: `Máy quay trượt ngang nhẹ trên bản đồ tư liệu lịch sử trải trên bàn gỗ sáng rõ; Mori đứng bên góc ${side === 'bottom-left' ? 'trái' : 'phải'} bàn gỗ quan sát.`,
+      imagePrompt: `Eye-level ${aspect} 2D hand-drawn colorful comic editorial desk scene, bold black ink outlines and warm cel shading: a detailed illustrated paper map spread flat on a warm oak study table with a brass compass, neat wooden pushpins, and stacked archival folders under soft desk-lamp light. Cute 3D paper-cut blue chibi mascot Mori stands safely beside the ${side} corner of the desk looking thoughtful. Peaceful historical documentary mood, zero text, no speech bubbles, no watermarks.`,
+      videoPrompt: `Smooth slow camera glide across the colorful hand-drawn 2D comic historical paper map and brass compass on a sunlit oak table while cute 3D paper-cut blue chibi mascot Mori stands calmly at the ${side} corner, warm documentary atmosphere, crisp ink outlines, zero text.`,
+    };
+  }
+
+  return {
+    sceneSetting: 'Bàn biên tập tin tức truyện tranh sáng rõ vẽ tay với hồ sơ tư liệu, kính lúp và đèn bàn ấm áp.',
+    sceneAction: `Máy quay lia nhẹ qua bàn hồ sơ tư liệu vẽ tay ấm áp; Mori đứng ngay ngắn ở góc ${side === 'bottom-left' ? 'trái' : 'phải'} khung hình nhìn tập trung.`,
+    imagePrompt: `Eye-level ${aspect} 2D hand-drawn colorful comic newsroom desk illustration, bold black ink outlines and vibrant cel shading: neat paper folders, a brass magnifying glass, a small globe, and warm morning sunlight streaming through a window. Cute 3D paper-cut blue chibi mascot Mori stands safely at the ${side} corner looking curious. Calm editorial storytelling mood, zero text, no speech bubbles, no watermarks.`,
+    videoPrompt: `Gentle smooth slow camera pan across the sunlit 2D hand-drawn comic newsroom desk with neat folders and magnifying glass while cute 3D paper-cut blue chibi mascot Mori stands calmly at the ${side} corner, crisp ink outlines, zero text.`,
+  };
+}
+
 export function buildSilentFallbackVideoPrompt(originalPrompt, tier = 1) {
   if ((Number(tier) || 1) >= 2) {
     return 'Gentle slow smooth camera drift across this 2D hand-drawn colorful comic illustration, subtle warm light shimmer and soft floating dust motes, calm still tableau, crisp ink linework, zero text.';
@@ -1550,11 +1609,13 @@ export async function submitVideoForScene({
             {
               code: reason2 === 'PUBLIC_ERROR_AUDIO_FILTERED'
                 ? 'audio_filtered'
-                : isAuthExpiredError(err2.status, err2.responseBody)
-                  ? 'need_login'
-                  : isQuotaError(err2.status, err2.responseBody)
-                    ? 'quota'
-                    : 'flow_error',
+                : reason2 === 'PUBLIC_ERROR_UNSAFE_GENERATION' || reason2 === 'PUBLIC_ERROR_DANGER_FILTER'
+                  ? 'content_safety'
+                  : isAuthExpiredError(err2.status, err2.responseBody)
+                    ? 'need_login'
+                    : isQuotaError(err2.status, err2.responseBody)
+                      ? 'quota'
+                      : 'flow_error',
               failureReason: reason2 || '',
             },
           );
@@ -1568,11 +1629,13 @@ export async function submitVideoForScene({
         {
           code: reason === 'PUBLIC_ERROR_AUDIO_FILTERED'
             ? 'audio_filtered'
-            : isAuthExpiredError(err.status, err.responseBody)
-              ? 'need_login'
-              : isQuotaError(err.status, err.responseBody)
-                ? 'quota'
-                : 'flow_error',
+            : reason === 'PUBLIC_ERROR_UNSAFE_GENERATION' || reason === 'PUBLIC_ERROR_DANGER_FILTER'
+              ? 'content_safety'
+              : isAuthExpiredError(err.status, err.responseBody)
+                ? 'need_login'
+                : isQuotaError(err.status, err.responseBody)
+                  ? 'quota'
+                  : 'flow_error',
           failureReason: reason || '',
         },
       );
@@ -1774,6 +1837,14 @@ export async function pollVideoGenerationsForScene({
     if (pending.some((p) => p.failureReason === 'PUBLIC_ERROR_AUDIO_FILTERED')) {
       err.code = 'audio_filtered';
       err.failureReason = 'PUBLIC_ERROR_AUDIO_FILTERED';
+    } else {
+      const safetyItem = pending.find(
+        (p) => p.failureReason === 'PUBLIC_ERROR_UNSAFE_GENERATION' || p.failureReason === 'PUBLIC_ERROR_DANGER_FILTER',
+      );
+      if (safetyItem) {
+        err.code = 'content_safety';
+        err.failureReason = safetyItem.failureReason;
+      }
     }
     throw err;
   }

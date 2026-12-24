@@ -47,6 +47,7 @@ import {
   updateProject,
 } from './studio/story-store.mjs';
 import { createRenderQueue } from './studio/render-queue.mjs';
+import { buildSafeEditorialSceneRewrite } from './veo3/flow-dom-runner.mjs';
 import {
   applyAiDirectorPlan,
   getAntigravityBridgeStatus,
@@ -560,7 +561,17 @@ function buildApp() {
 
         const touchedAutoSync = autoSyncFields.some((k) => req.body?.[k] !== undefined);
         const manualPromptEdit = req.body?.imagePrompt !== undefined || req.body?.videoPrompt !== undefined;
-        if (req.body?.reimagine === true) {
+        if (req.body?.safeRewrite === true) {
+          const safe = buildSafeEditorialSceneRewrite(scene, p.settings);
+          scene.sceneSetting = safe.sceneSetting;
+          scene.sceneAction = safe.sceneAction;
+          scene.visualNote = safe.sceneAction;
+          scene.imagePrompt = safe.imagePrompt;
+          scene.videoPrompt = safe.videoPrompt;
+          scene.lastError = null;
+          scene.status = 'draft';
+          scene.notice = 'Đã chuyển sang góc máy tư liệu an toàn (tránh mép cao / yếu tố nhạy cảm).';
+        } else if (req.body?.reimagine === true) {
           reimagineSingleScene(scene, p.scenes, p.settings);
         } else if (req.body?.rebuildPrompts === true || (touchedAutoSync && !manualPromptEdit)) {
           const prompts = buildScenePrompts(scene, p.settings);

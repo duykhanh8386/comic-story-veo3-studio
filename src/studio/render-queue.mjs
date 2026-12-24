@@ -7,13 +7,14 @@ import {
   updateAccountStatus,
 } from '../browser/veo3-browser.mjs';
 import {
+  buildSafeEditorialVideoPrompt,
   buildSilentFallbackVideoPrompt,
   ensureFlowTabAndProject,
   generateKeyframesForScene,
   pollVideoGenerationsForScene,
   submitVideoForScene,
 } from '../veo3/flow-dom-runner.mjs';
-import { isAudioFilteredError } from '../veo3/flow-rpc.mjs';
+import { isAudioFilteredError, isContentSafetyError } from '../veo3/flow-rpc.mjs';
 import { getProject, getProjectPaths, updateProject } from './story-store.mjs';
 
 const DEFAULT_MAX_CONCURRENT_SCENES = 3;
@@ -324,6 +325,7 @@ export function createRenderQueue({ resolveReferenceItems }) {
         mode: validMode,
         reuseExistingKeyframes: Boolean(onlyPending && validMode === 'one_shot'),
         audioFallbackAttempt: prevAudioFiltered ? 1 : 0,
+        safetyFallbackAttempt: 0,
         videoPromptOverride: prevAudioFiltered ? buildSilentFallbackVideoPrompt(scene.videoPrompt, 1) : '',
         preferAlternateKeyframe: false,
         status: 'queued',
@@ -427,6 +429,36 @@ export function createRenderQueue({ resolveReferenceItems }) {
           s.status = s.videos?.length ? 'video_ready' : s.keyframeImages?.length ? 'image_ready' : 'draft';
           s.lastError = null;
           s.notice = `Veo 3 lọc âm thanh gốc (PUBLIC_ERROR_AUDIO_FILTERED) — Đang tự thử lại mức ${nextTier}/2 (chuyển động hình ảnh thuần${altNote}).`;
+        }
+      });
+    } catch {
+      // ignore if project deleted
+    }
+    queueMicrotask(() => ensureLoop());
+  }
+
+  function requeueForSafeVideoFallback(task, sceneOrder, originalVideoPrompt) {
+    task.safetyFallbackAttempt = (Number(task.safetyFallbackAttempt) || 0) + 1;
+    task.mode = 'videos';
+    task.videoPromptOverride = buildSafeEditorialVideoPrompt(originalVideoPrompt);
+    task.preferAlternateKeyframe = true;
+    task._controller = new AbortController();
+    setTaskState(task, {
+      status: 'queued',
+      phase: 'video_prepare',
+      stepStage: 2,
+      progress: 12,
+      finishedAt: null,
+      error: null,
+      message: `Cảnh ${sceneOrder}: Flow lọc an toàn nội dung → Tự động thử lại bằng prompt tư liệu an toàn...`,
+    });
+    try {
+      mutateProject(task.projectId, (proj) => {
+        const s = proj.scenes.find((x) => x.id === task.sceneId);
+        if (s) {
+          s.status = s.videos?.length ? 'video_ready' : s.keyframeImages?.length ? 'image_ready' : 'draft';
+          s.lastError = null;
+          s.notice = 'Flow lọc an toàn nội dung — Đang tự động thử lại bằng prompt tư liệu an toàn.';
         }
       });
     } catch {
@@ -716,11 +748,24 @@ export function createRenderQueue({ resolveReferenceItems }) {
           requeueForSilentVideoFallback(task, liveScene.order, liveScene.videoPrompt);
           return;
         }
+        if (
+          isContentSafetyError(err) &&
+          (Number(task.safetyFallbackAttempt) || 0) < 1 &&
+          task.status !== 'cancelled' &&
+          !haltingPromise &&
+          haltedAlert?.code !== 'verification_required'
+        ) {
+          requeueForSafeVideoFallback(task, liveScene.order, liveScene.videoPrompt);
+          return;
+        }
         mutateProject(task.projectId, (proj) => {
           const s = proj.scenes.find((x) => x.id === liveScene.id);
           if (s) {
             s.status = s.videos?.length ? 'video_ready' : 'error';
             s.lastError = err.message;
+            if (isContentSafetyError(err)) {
+              s.notice = 'Ảnh khung hiện tại có thể chứa góc nhìn nhạy cảm với bộ lọc an toàn. Hãy bấm nút "🛡️ Đổi góc máy an toàn & Render lại" ngay bên dưới để vẽ lại ảnh + video mới.';
+            }
           }
         });
         setTaskState(task, {
@@ -962,12 +1007,24 @@ export function createRenderQueue({ resolveReferenceItems }) {
               }
               requeueForSilentVideoFallback(next, next.sceneOrder, origPrompt);
               continue;
+            } else if (isContentSafetyError(err) && (Number(next.safetyFallbackAttempt) || 0) < 1 && next.status !== 'cancelled') {
+              let origPrompt = '';
+              try {
+                origPrompt = getProject(next.projectId)?.scenes?.find((x) => x.id === next.sceneId)?.videoPrompt || '';
+              } catch {
+                // ignore
+              }
+              requeueForSafeVideoFallback(next, next.sceneOrder, origPrompt);
+              continue;
             } else {
               mutateProject(next.projectId, (proj) => {
                 const s = proj.scenes.find((x) => x.id === next.sceneId);
                 if (s) {
                   s.status = s.videos?.length ? 'video_ready' : 'error';
                   s.lastError = err.message;
+                  if (isContentSafetyError(err)) {
+                    s.notice = 'Ảnh khung hiện tại có thể chứa góc nhìn nhạy cảm với bộ lọc an toàn. Hãy bấm nút "🛡️ Đổi góc máy an toàn & Render lại" ngay bên dưới để vẽ lại ảnh + video mới.';
+                  }
                 }
               });
               setTaskState(next, {

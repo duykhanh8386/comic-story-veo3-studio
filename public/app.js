@@ -1170,7 +1170,7 @@ function bindSafeRewriteButtons(rootEl) {
         const updated = (state.project?.scenes || []).find((s) => s.id === sceneId);
         updateSceneCardDirectorDOM(btn.closest('.scene-card'), updated);
         showToast('Đã đổi góc máy an toàn, tách sang dự án Flow mới & xếp hàng render lại Ảnh + Video!', 'ok', 4200);
-        await enqueueScenes({ mode: 'one_shot', sceneIds: [sceneId], onlyPending: false });
+        await enqueueScenes('one_shot', [sceneId], { onlyPending: false });
       } catch (err) {
         showToast(err.message, 'error');
         btn.disabled = false;
@@ -1494,6 +1494,11 @@ function renderMasterOutput() {
 
 // ---- FIFO Queue & Background Jobs Polling ----
 async function enqueueScenes(mode, sceneIds = null, { onlyPending = false } = {}) {
+  if (mode && typeof mode === 'object') {
+    onlyPending = Boolean(mode.onlyPending);
+    sceneIds = mode.sceneIds ?? null;
+    mode = mode.mode || 'one_shot';
+  }
   if (!state.project) return;
   try {
     const concurrency = Number($('queueConcurrencySelect')?.value) || 3;

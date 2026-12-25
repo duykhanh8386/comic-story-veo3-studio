@@ -10,6 +10,7 @@ import {
 import { detectTextLanguage } from './script-planner.mjs';
 import { translateTextsBatch } from './translator.mjs';
 import { probeMedia, resolveMediaBinaries, runCommandBin } from './media-tools.mjs';
+import { getDriveFreeInfo, getMediaStorageRoot, resolveProjectFilePath, resolveSceneMediaPath } from './story-store.mjs';
 
 export function buildAtempoChain(tempo) {
   let t = Number(tempo);
@@ -227,7 +228,7 @@ export function computeSceneSyncPlan({
   };
 }
 
-async function prepareSceneNarrationAudio({ inputPath, outWavPath, profile, signal }) {
+async function prepareSceneNarrationAudio({ inputPath, outWavPath, profile, signal, tempDir }) {
   if (!inputPath || !fs.existsSync(inputPath)) return null;
   if (!profile?.trimInternalSilence && !profile?.broadcastMaster) {
     return null;
@@ -267,7 +268,7 @@ async function prepareSceneNarrationAudio({ inputPath, outWavPath, profile, sign
         '-c:a', 'pcm_s16le',
         outWavPath,
       ],
-      { signal, timeoutMs: 60_000 },
+      { signal, timeoutMs: 60_000, tempDir },
     );
     const info = await probeMedia(outWavPath, signal);
     if (info.hasAudio && info.duration >= 0.2) {
@@ -389,7 +390,7 @@ function buildVeoSfxFilterChain(stretchRatio, veoAudioMode, targetSec) {
   return base.join(',');
 }
 
-async function concatRawSceneClips(clipPaths, outPath, width, height, signal, { keepAudio = false, sharpen = false, crf = '17' } = {}) {
+async function concatRawSceneClips(clipPaths, outPath, width, height, signal, { keepAudio = false, sharpen = false, crf = '17', tempDir } = {}) {
   if (clipPaths.length === 1) return clipPaths[0];
   const { ffmpeg } = resolveMediaBinaries();
   const tmpDir = path.dirname(outPath);
@@ -411,13 +412,26 @@ async function concatRawSceneClips(clipPaths, outPath, width, height, signal, { 
       '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
       segOut,
     );
-    await runCommandBin(ffmpeg, args, { signal });
+    await runCommandBin(ffmpeg, args, { signal, tempDir });
     normFiles.push(segOut);
   }
   const listFile = path.join(tmpDir, 'pre_concat.txt');
   fs.writeFileSync(listFile, normFiles.map((f) => `file '${escapeConcatPath(f)}'`).join('\n'), 'utf8');
-  await runCommandBin(ffmpeg, ['-v', 'error', '-nostdin', '-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', outPath], { signal });
+  await runCommandBin(ffmpeg, ['-v', 'error', '-nostdin', '-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', outPath], { signal, tempDir });
   return outPath;
+}
+
+function moveFileSafe(srcPath, dstPath) {
+  try {
+    fs.renameSync(srcPath, dstPath);
+  } catch (err) {
+    if (err?.code === 'EXDEV') {
+      fs.copyFileSync(srcPath, dstPath);
+      fs.unlinkSync(srcPath);
+    } else {
+      throw err;
+    }
+  }
 }
 
 export async function assembleStoryMasterVideo({
@@ -443,7 +457,12 @@ export async function assembleStoryMasterVideo({
       scene,
       selectedClips: (scene.selectedVideoIds || [])
         .map((vid) => (scene.videos || []).find((v) => v.id === vid))
-        .filter((v) => v && v.filePath && fs.existsSync(v.filePath)),
+        .map((v) => {
+          if (!v) return null;
+          const resolvedPath = resolveSceneMediaPath(project.id, 'videos', v);
+          return resolvedPath ? { ...v, filePath: resolvedPath } : null;
+        })
+        .filter(Boolean),
     }))
     .filter((entry) => entry.selectedClips.length > 0);
 
@@ -460,7 +479,14 @@ export async function assembleStoryMasterVideo({
 
   fs.mkdirSync(paths.audio, { recursive: true });
   fs.mkdirSync(paths.exports, { recursive: true });
-  const workDir = fs.mkdtempSync(path.join(paths.exports, '.assemble-'));
+  const tempBase = paths.tempAssembleRoot || path.join(getMediaStorageRoot(), 'temp_assemble');
+  fs.mkdirSync(tempBase, { recursive: true });
+  const freeCheck = getDriveFreeInfo(tempBase);
+  if (freeCheck.freeBytes !== null && freeCheck.freeBytes < 500 * 1024 * 1024) {
+    const freeMb = Math.round(freeCheck.freeBytes / (1024 * 1024));
+    throw new Error(`Ổ đĩa ghép video tạm (${tempBase}) chỉ còn ${freeMb} MB trống (cần tối thiểu 500 MB). Hãy chuyển sang ổ D hoặc dọn dung lượng.`);
+  }
+  const workDir = fs.mkdtempSync(path.join(tempBase, 'assemble-'));
 
   const syncMode = syncOptions.syncMode || project.settings?.syncMode || 'smart';
   const profile = resolveNarrationProfile(syncOptions.narrationStyle || project.settings?.narrationStyle || 'news_broadcast');
@@ -537,136 +563,145 @@ export async function assembleStoryMasterVideo({
 
       const sceneDir = path.join(workDir, `scene_${String(i + 1).padStart(4, '0')}`);
       fs.mkdirSync(sceneDir, { recursive: true });
-      const rawSceneVideo = await concatRawSceneClips(
-        selectedClips.map((c) => c.filePath),
-        path.join(sceneDir, 'raw_scene.mp4'),
-        width,
-        height,
-        signal,
-        { keepAudio: keepAmbientAudio, sharpen: resSpec.sharpen, crf: resSpec.crf },
-      );
-      const videoInfo = await probeMedia(rawSceneVideo, signal);
-      const rhythm = analyzeSceneRhythm({
-        text: tts.text,
-        sceneIndex: i,
-        totalScenes: selectedScenes.length,
-        profile,
-      });
-
-      let voiceInputPath = tts.path;
-      let voiceRawDuration = tts.duration;
-      if (tts.path && tts.duration > 0.05) {
-        const prepared = await prepareSceneNarrationAudio({
-          inputPath: tts.path,
-          outWavPath: path.join(sceneDir, 'vo_ready.wav'),
-          profile,
+      try {
+        const rawSceneVideo = await concatRawSceneClips(
+          selectedClips.map((c) => c.filePath),
+          path.join(sceneDir, 'raw_scene.mp4'),
+          width,
+          height,
           signal,
+          { keepAudio: keepAmbientAudio, sharpen: resSpec.sharpen, crf: resSpec.crf, tempDir: workDir },
+        );
+        const videoInfo = await probeMedia(rawSceneVideo, signal);
+        const rhythm = analyzeSceneRhythm({
+          text: tts.text,
+          sceneIndex: i,
+          totalScenes: selectedScenes.length,
+          profile,
         });
-        if (prepared) {
-          voiceInputPath = prepared.path;
-          voiceRawDuration = prepared.duration;
-        }
-      }
 
-      const syncPlan = computeSceneSyncPlan({
-        originalVideoSec: videoInfo.duration,
-        rawAudioSec: voiceRawDuration,
-        syncMode,
-        targetVoiceRate: rhythm.targetVoiceRate,
-        minVoiceRate,
-        maxVoiceRate,
-        maxVideoSpeedup,
-        leadIn: rhythm.leadIn,
-        tailPad: rhythm.tailPad,
-      });
-
-      const segPath = path.join(workDir, `segment_${String(i + 1).padStart(4, '0')}.mp4`);
-      const vf = buildComicVideoFilter({
-        width,
-        height,
-        sharpen: resSpec.sharpen,
-        videoStretch: syncPlan.videoStretch,
-        includeFps: true,
-      });
-
-      const delayMs = Math.round(syncPlan.leadIn * 1000);
-      const fadeOutStart = Math.max(0.05, syncPlan.finalSceneSec - 0.025).toFixed(3);
-      const encodeSegment = async (useAmbient) => {
-        const args = ['-v', 'error', '-nostdin', '-y', '-i', rawSceneVideo];
-        if (voiceInputPath && voiceRawDuration > 0.05) {
-          args.push('-i', voiceInputPath);
-          const voiceFilters = [
-            'aformat=sample_rates=44100:channel_layouts=stereo',
-            'asetpts=N/SR/TB',
-          ];
-          if (Math.abs(syncPlan.voiceRate - 1.0) > 0.005) {
-            voiceFilters.push(buildAtempoChain(syncPlan.voiceRate), 'asetpts=N/SR/TB');
+        let voiceInputPath = tts.path;
+        let voiceRawDuration = tts.duration;
+        if (tts.path && tts.duration > 0.05) {
+          const prepared = await prepareSceneNarrationAudio({
+            inputPath: tts.path,
+            outWavPath: path.join(sceneDir, 'vo_ready.wav'),
+            profile,
+            signal,
+            tempDir: workDir,
+          });
+          if (prepared) {
+            voiceInputPath = prepared.path;
+            voiceRawDuration = prepared.duration;
           }
-          if (delayMs > 0) voiceFilters.push(`adelay=${delayMs}|${delayMs}`);
-          voiceFilters.push('apad', `atrim=0:${syncPlan.finalSceneSec.toFixed(3)}`, 'asetpts=N/SR/TB');
+        }
 
-          if (useAmbient && videoInfo.hasAudio) {
+        const syncPlan = computeSceneSyncPlan({
+          originalVideoSec: videoInfo.duration,
+          rawAudioSec: voiceRawDuration,
+          syncMode,
+          targetVoiceRate: rhythm.targetVoiceRate,
+          minVoiceRate,
+          maxVoiceRate,
+          maxVideoSpeedup,
+          leadIn: rhythm.leadIn,
+          tailPad: rhythm.tailPad,
+        });
+
+        const segPath = path.join(workDir, `segment_${String(i + 1).padStart(4, '0')}.mp4`);
+        const vf = buildComicVideoFilter({
+          width,
+          height,
+          sharpen: resSpec.sharpen,
+          videoStretch: syncPlan.videoStretch,
+          includeFps: true,
+        });
+
+        const delayMs = Math.round(syncPlan.leadIn * 1000);
+        const fadeOutStart = Math.max(0.05, syncPlan.finalSceneSec - 0.025).toFixed(3);
+        const encodeSegment = async (useAmbient) => {
+          const args = ['-v', 'error', '-nostdin', '-y', '-i', rawSceneVideo];
+          if (voiceInputPath && voiceRawDuration > 0.05) {
+            args.push('-i', voiceInputPath);
+            const voiceFilters = [
+              'aformat=sample_rates=44100:channel_layouts=stereo',
+              'asetpts=N/SR/TB',
+            ];
+            if (Math.abs(syncPlan.voiceRate - 1.0) > 0.005) {
+              voiceFilters.push(buildAtempoChain(syncPlan.voiceRate), 'asetpts=N/SR/TB');
+            }
+            if (delayMs > 0) voiceFilters.push(`adelay=${delayMs}|${delayMs}`);
+            voiceFilters.push('apad', `atrim=0:${syncPlan.finalSceneSec.toFixed(3)}`, 'asetpts=N/SR/TB');
+
+            if (useAmbient && videoInfo.hasAudio) {
+              const sfxChain = buildVeoSfxFilterChain(1 / syncPlan.videoStretch, veoAudioMode, syncPlan.finalSceneSec);
+              const fc =
+                `[0:v]${vf}[v];` +
+                `[1:a]${voiceFilters.join(',')},afade=t=in:st=0:d=0.012,afade=t=out:st=${fadeOutStart}:d=0.025,asplit=2[vo_main][vo_sc];` +
+                `[0:a]${sfxChain}[sfx_raw];` +
+                `[sfx_raw][vo_sc]sidechaincompress=threshold=0.022:ratio=7:attack=12:release=260[sfx_duck];` +
+                `[vo_main][sfx_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=N/SR/TB[a]`;
+              args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
+            } else {
+              // Pure TTS narration track: completely discard Veo 3's [0:a] audio stream!
+              const fc =
+                `[0:v]${vf}[v];` +
+                `[1:a]${voiceFilters.join(',')},afade=t=in:st=0:d=0.012,afade=t=out:st=${fadeOutStart}:d=0.025[a]`;
+              args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
+            }
+          } else if (useAmbient && videoInfo.hasAudio) {
             const sfxChain = buildVeoSfxFilterChain(1 / syncPlan.videoStretch, veoAudioMode, syncPlan.finalSceneSec);
-            const fc =
-              `[0:v]${vf}[v];` +
-              `[1:a]${voiceFilters.join(',')},afade=t=in:st=0:d=0.012,afade=t=out:st=${fadeOutStart}:d=0.025,asplit=2[vo_main][vo_sc];` +
-              `[0:a]${sfxChain}[sfx_raw];` +
-              `[sfx_raw][vo_sc]sidechaincompress=threshold=0.022:ratio=7:attack=12:release=260[sfx_duck];` +
-              `[vo_main][sfx_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,atrim=0:${syncPlan.finalSceneSec.toFixed(3)},asetpts=N/SR/TB[a]`;
+            const fc = `[0:v]${vf}[v];[0:a]${sfxChain}[a]`;
             args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
           } else {
-            // Pure TTS narration track: completely discard Veo 3's [0:a] audio stream!
-            const fc =
-              `[0:v]${vf}[v];` +
-              `[1:a]${voiceFilters.join(',')},afade=t=in:st=0:d=0.012,afade=t=out:st=${fadeOutStart}:d=0.025[a]`;
-            args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
+            args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+            args.push('-vf', vf, '-map', '0:v:0', '-map', '1:a:0');
           }
-        } else if (useAmbient && videoInfo.hasAudio) {
-          const sfxChain = buildVeoSfxFilterChain(1 / syncPlan.videoStretch, veoAudioMode, syncPlan.finalSceneSec);
-          const fc = `[0:v]${vf}[v];[0:a]${sfxChain}[a]`;
-          args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]');
-        } else {
-          args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
-          args.push('-vf', vf, '-map', '0:v:0', '-map', '1:a:0');
+
+          args.push(
+            '-t', syncPlan.finalSceneSec.toFixed(3),
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', resSpec.crf,
+            '-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2',
+            '-movflags', '+faststart',
+            segPath,
+          );
+          await runCommandBin(ffmpeg, args, { signal, tempDir: workDir });
+        };
+
+        await encodeSegment(keepAmbientAudio);
+        let segInfo = await probeMedia(segPath, signal);
+        let actualSec = segInfo.videoDuration || segInfo.duration || syncPlan.finalSceneSec;
+
+        // Per-segment audio integrity guard: never accept a dropped/silent audio stream
+        if (voiceInputPath && voiceRawDuration > 0.05 && (!segInfo.hasAudio || segInfo.audioDuration < Math.max(0.4, actualSec - 0.8))) {
+          await encodeSegment(false);
+          segInfo = await probeMedia(segPath, signal);
+          actualSec = segInfo.videoDuration || segInfo.duration || syncPlan.finalSceneSec;
         }
 
-        args.push(
-          '-t', syncPlan.finalSceneSec.toFixed(3),
-          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', resSpec.crf,
-          '-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2',
-          '-movflags', '+faststart',
+        alignDone += 1;
+        onProgress?.({
+          step: 'align',
+          progress: 35 + Math.round((alignDone / selectedScenes.length) * 50),
+          message: `Đã dựng xong ${alignDone}/${selectedScenes.length} cảnh ${resSpec.label}...`,
+        });
+
+        return {
           segPath,
-        );
-        await runCommandBin(ffmpeg, args, { signal });
-      };
-
-      await encodeSegment(keepAmbientAudio);
-      let segInfo = await probeMedia(segPath, signal);
-      let actualSec = segInfo.videoDuration || segInfo.duration || syncPlan.finalSceneSec;
-
-      // Per-segment audio integrity guard: never accept a dropped/silent audio stream
-      if (voiceInputPath && voiceRawDuration > 0.05 && (!segInfo.hasAudio || segInfo.audioDuration < Math.max(0.4, actualSec - 0.8))) {
-        await encodeSegment(false);
-        segInfo = await probeMedia(segPath, signal);
-        actualSec = segInfo.videoDuration || segInfo.duration || syncPlan.finalSceneSec;
+          actualSec,
+          scene,
+          tts,
+          selectedClips,
+          syncPlan,
+          beatType: rhythm.beatType,
+        };
+      } finally {
+        try {
+          fs.rmSync(sceneDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
       }
-
-      alignDone += 1;
-      onProgress?.({
-        step: 'align',
-        progress: 35 + Math.round((alignDone / selectedScenes.length) * 50),
-        message: `Đã dựng xong ${alignDone}/${selectedScenes.length} cảnh ${resSpec.label}...`,
-      });
-
-      return {
-        segPath,
-        actualSec,
-        scene,
-        tts,
-        selectedClips,
-        syncPlan,
-        beatType: rhythm.beatType,
-      };
     });
 
     const segmentFiles = [];
@@ -724,7 +759,7 @@ export async function assembleStoryMasterVideo({
         '-movflags', '+faststart',
         rawMasterPath,
       ],
-      { signal, timeoutMs: 1_200_000 },
+      { signal, timeoutMs: 1_200_000, tempDir: workDir },
     );
 
     const srtFile = `subtitles_${ts}.srt`;
@@ -753,16 +788,16 @@ export async function assembleStoryMasterVideo({
           '-c:a', 'copy', '-movflags', '+faststart',
           masterVideoPath,
         ],
-        { cwd: workDir, signal, timeoutMs: 1_800_000 },
+        { cwd: workDir, signal, timeoutMs: 1_800_000, tempDir: workDir },
       );
     } else {
-      fs.copyFileSync(rawMasterPath, masterVideoPath);
+      moveFileSafe(rawMasterPath, masterVideoPath);
     }
 
     const masterAudioFile = `narration_adam_${ts}.mp3`;
     const masterAudioPath = path.join(paths.exports, masterAudioFile);
     onProgress?.({ step: 'audio_export', progress: 97, message: 'Đang xuất file âm thanh giọng đọc Adam (.mp3)...' });
-    await runCommandBin(ffmpeg, ['-v', 'error', '-nostdin', '-y', '-i', masterVideoPath, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', masterAudioPath], { signal, timeoutMs: 1_200_000 });
+    await runCommandBin(ffmpeg, ['-v', 'error', '-nostdin', '-y', '-i', masterVideoPath, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', masterAudioPath], { signal, timeoutMs: 1_200_000, tempDir: workDir });
 
     const masterInfo = await probeMedia(masterVideoPath, signal);
     return {
@@ -806,10 +841,10 @@ export async function upscaleExistingMasterVideo({
 }) {
   const { ffmpeg } = resolveMediaBinaries();
   const prev = project?.masterOutput;
-  const candidate = prev?.masterVideoPath
+  const candidate = prev?.masterVideoPath && fs.existsSync(prev.masterVideoPath)
     ? prev.masterVideoPath
     : prev?.masterVideoFile
-      ? path.join(paths.exports, path.basename(prev.masterVideoFile))
+      ? resolveProjectFilePath(project.id, 'exports', path.basename(prev.masterVideoFile))
       : '';
   if (!candidate || !fs.existsSync(candidate)) {
     throw new Error('Không tìm thấy file Video Lớn hiện có để nâng cấp độ phân giải.');
@@ -825,6 +860,8 @@ export async function upscaleExistingMasterVideo({
   const resSpec = resolveOutputDimensions(aspectRatio, outputResolution);
 
   fs.mkdirSync(paths.exports, { recursive: true });
+  const tempBase = paths.tempAssembleRoot || path.join(getMediaStorageRoot(), 'temp_assemble');
+  fs.mkdirSync(tempBase, { recursive: true });
   const ts = Date.now();
   const masterVideoFile = `story_master_${resSpec.tier}_${ts}.mp4`;
   const masterVideoPath = path.join(paths.exports, masterVideoFile);
@@ -852,7 +889,7 @@ export async function upscaleExistingMasterVideo({
       '-movflags', '+faststart',
       masterVideoPath,
     ],
-    { signal, timeoutMs: 1_200_000 },
+    { signal, timeoutMs: 1_200_000, tempDir: tempBase },
   );
 
   onProgress?.({

@@ -130,6 +130,9 @@ app.whenReady().then(async () => {
       if (!process.env.COMIC_STUDIO_DATA_DIR) {
         process.env.COMIC_STUDIO_DATA_DIR = path.join(app.getPath('userData'), 'data');
       }
+      if (!process.env.COMIC_STUDIO_MEDIA_DIR && process.platform === 'win32' && fs.existsSync('D:\\')) {
+        process.env.COMIC_STUDIO_MEDIA_DIR = 'D:\\ComicStoryStudio_Data';
+      }
       process.env.COMIC_STUDIO_LIVE_APP_DIR = path.join(app.getPath('userData'), 'live-app');
       process.env.COMIC_STUDIO_BIN_DIR = path.join(process.resourcesPath, 'bin');
     }

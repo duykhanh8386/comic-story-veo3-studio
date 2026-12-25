@@ -129,7 +129,7 @@ export function checkMediaBinaries() {
   }
 }
 
-export async function runCommandBin(bin, args, { cwd, signal, timeoutMs = 600_000 } = {}) {
+export async function runCommandBin(bin, args, { cwd, signal, timeoutMs = 600_000, tempDir } = {}) {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const combinedSignal = signal
     ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
@@ -138,6 +138,9 @@ export async function runCommandBin(bin, args, { cwd, signal, timeoutMs = 600_00
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
       ...(cwd ? { cwd } : {}),
+      ...(tempDir
+        ? { env: { ...process.env, TEMP: tempDir, TMP: tempDir, TMPDIR: tempDir } }
+        : {}),
       windowsHide: true,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],

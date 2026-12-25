@@ -155,8 +155,9 @@ function switchTab(tabId) {
   document.querySelectorAll('.tab-panel').forEach((panel) => {
     panel.classList.toggle('active', panel.id === `panel-${tabId}`);
   });
-  if (tabId === 'assemble' && state.galleryDirty) {
-    renderGalleryAndTimeline();
+  if (tabId === 'assemble') {
+    if (state.galleryDirty) renderGalleryAndTimeline();
+    refreshStorageStatus({ silent: true });
   }
 }
 
@@ -1653,6 +1654,41 @@ function hideJobBanner() {
   renderQueueBanner();
 }
 
+async function refreshStorageStatus({ silent = false } = {}) {
+  const input = $('storageRootInput');
+  const badge = $('storageFreeBadge');
+  const migrateBtn = $('btnMigrateLegacyToD');
+  if (!input || !badge) return;
+  try {
+    const res = await api('/api/storage');
+    const st = res.storage;
+    if (!st) return;
+    state.storage = st;
+    if (document.activeElement !== input) {
+      input.value = st.mediaRoot || '';
+    }
+    const driveLabel = String(st.mediaRoot || '').match(/^([A-Za-z]:)/)?.[1]?.toUpperCase() || '';
+    if (typeof st.mediaDriveFreeGb === 'number') {
+      badge.textContent = `${driveLabel ? `Ổ ${driveLabel[0]} ` : ''}trống ${st.mediaDriveFreeGb.toFixed(1)} GB`;
+      badge.className = `badge ${st.mediaDriveFreeGb < 5 ? 'badge-warn' : 'badge-free'}`;
+    } else {
+      badge.textContent = driveLabel ? `Ổ ${driveLabel[0]}` : 'Sẵn sàng';
+      badge.className = 'badge badge-free';
+    }
+    if (migrateBtn) {
+      if (st.hasLegacyProjectsOnDifferentRoot && st.legacyProjectCount > 0) {
+        const legacyFree = typeof st.legacyDriveFreeGb === 'number' ? ` (ổ C còn ${st.legacyDriveFreeGb.toFixed(1)} GB)` : '';
+        migrateBtn.hidden = false;
+        migrateBtn.textContent = `🚚 Chuyển ${st.legacyProjectCount} dự án cũ từ ổ C sang ${driveLabel || 'ổ đích'}${legacyFree}`;
+      } else {
+        migrateBtn.hidden = true;
+      }
+    }
+  } catch (err) {
+    if (!silent) showToast(err.message, 'error');
+  }
+}
+
 async function pollJob() {
   if (!state.activeJobId) return;
   try {
@@ -1683,7 +1719,13 @@ async function pollJob() {
           'ok',
           6500,
         );
+      } else if (job.type === 'migrate_storage') {
+        await refreshStorageStatus({ silent: true });
+        await loadProjects();
+        if (state.project) renderProject();
+        showToast(job.message || 'Đã chuyển dự án sang ổ D thành công!', 'ok', 6500);
       } else {
+        await refreshStorageStatus({ silent: true });
         showToast(job.message || 'Tác vụ hoàn tất!', 'ok', 6000);
         renderMasterOutput();
       }
@@ -2580,6 +2622,58 @@ async function init() {
     }
   };
 
+  if ($('btnPickStorageFolder')) {
+    $('btnPickStorageFolder').onclick = async () => {
+      const btn = $('btnPickStorageFolder');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/storage/pick-folder', { method: 'POST' });
+        if (res.picked) {
+          await refreshStorageStatus({ silent: true });
+          await loadProjects();
+          showToast(`Đã chuyển thư mục ghép & lưu video sang ${res.storage.mediaRoot}`, 'ok', 4500);
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  if ($('btnSaveStorageFolder')) {
+    $('btnSaveStorageFolder').onclick = async () => {
+      const target = String($('storageRootInput')?.value || '').trim();
+      if (!target) return showToast('Hãy nhập đường dẫn thư mục hợp lệ (ví dụ D:\\ComicStoryStudio_Data).', 'error');
+      const btn = $('btnSaveStorageFolder');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/storage', {
+          method: 'POST',
+          body: JSON.stringify({ mediaRoot: target }),
+        });
+        await refreshStorageStatus({ silent: true });
+        await loadProjects();
+        showToast(`Đã lưu thư mục ghép & xuất video: ${res.storage.mediaRoot}`, 'ok', 4500);
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  if ($('btnMigrateLegacyToD')) {
+    $('btnMigrateLegacyToD').onclick = async () => {
+      const st = state.storage;
+      const target = st?.mediaRoot || 'D:\\ComicStoryStudio_Data';
+      if (!confirm(`Chuyển toàn bộ ${st?.legacyProjectCount || ''} dự án cũ từ ổ C sang "${target}" để giải phóng dung lượng ổ C?\n\nDữ liệu sẽ được chép & kiểm tra kích thước đầy đủ trước khi xóa bản cũ trên ổ C.`)) {
+        return;
+      }
+      await startJob('/api/storage/migrate-legacy', { projectId: state.project?.id || 'storage' });
+    };
+  }
+
   $('btnAssembleMaster').onclick = () =>
     startJob(`/api/projects/${encodeURIComponent(state.project.id)}/jobs/assemble`, {
       language: $('voiceLanguageSelect').value,
@@ -2624,6 +2718,7 @@ async function init() {
 
     await refreshAccounts();
     await loadProjects();
+    refreshStorageStatus({ silent: true });
     recordProjectsSnapshot(state.projects);
     startExternalSyncPolling();
     refreshAntigravityStatus({ silent: true });

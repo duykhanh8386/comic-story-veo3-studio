@@ -15,7 +15,7 @@ import {
   submitVideoForScene,
 } from '../veo3/flow-dom-runner.mjs';
 import { isAudioFilteredError, isContentSafetyError } from '../veo3/flow-rpc.mjs';
-import { getProject, getProjectPaths, updateProject } from './story-store.mjs';
+import { getProject, getProjectPaths, resolveSceneMediaPath, updateProject } from './story-store.mjs';
 
 const DEFAULT_MAX_CONCURRENT_SCENES = 3;
 const SUBMIT_BREATHER_MS = 1500;
@@ -838,11 +838,15 @@ export function createRenderQueue({ resolveReferenceItems }) {
         freshScene.keyframeImages[0];
       if (task.preferAlternateKeyframe && Array.isArray(freshScene.keyframeImages) && freshScene.keyframeImages.length > 1) {
         const altImg = freshScene.keyframeImages.find(
-          (x) => x.id !== freshScene.selectedImageId && x.filePath && fs.existsSync(x.filePath),
+          (x) => x.id !== freshScene.selectedImageId && Boolean(resolveSceneMediaPath(task.projectId, 'images', x)),
         );
         if (altImg) existingImg = altImg;
       }
-      const hasValidExistingImg = Boolean(existingImg?.filePath && fs.existsSync(existingImg.filePath));
+      const existingImgPath = resolveSceneMediaPath(task.projectId, 'images', existingImg);
+      if (existingImg && existingImgPath) {
+        existingImg = { ...existingImg, filePath: existingImgPath };
+      }
+      const hasValidExistingImg = Boolean(existingImgPath);
 
       let ranStage1 = false;
       if (task.mode === 'keyframes') {

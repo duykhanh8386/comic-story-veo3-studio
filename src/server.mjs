@@ -38,12 +38,18 @@ import {
   APP_ROOT,
   BUNDLED_REFS_DIR,
   BUNDLED_REFERENCES,
-  VOICE_PREVIEWS_DIR,
+  cleanupStaleAssembleTempDirs,
   createProject,
   deleteProject,
+  getMediaStorageRoot,
   getProject,
   getProjectPaths,
+  getStorageStatus,
+  getVoicePreviewsDir,
   listProjects,
+  migrateLegacyProjectsToActiveRoot,
+  resolveProjectFilePath,
+  setMediaStorageRoot,
   updateProject,
 } from './studio/story-store.mjs';
 import { createRenderQueue } from './studio/render-queue.mjs';
@@ -78,7 +84,11 @@ import {
 } from './voice/adam-tts.mjs';
 
 const PUBLIC_DIR = path.join(APP_ROOT, 'public');
-fs.mkdirSync(VOICE_PREVIEWS_DIR, { recursive: true });
+try {
+  fs.mkdirSync(getVoicePreviewsDir(), { recursive: true });
+} catch {
+  // will retry on demand
+}
 
 const MIME_MAP = {
   '.mp4': 'video/mp4',
@@ -139,8 +149,8 @@ function resolveProjectReferenceItems(project) {
   }
   for (const r of project.customReferences || []) {
     if (!r.enabled) continue;
-    const full = path.join(paths.references, path.basename(r.filename));
-    if (fs.existsSync(full)) refs.push({ role: 'custom', name: r.filename, path: full });
+    const full = resolveProjectFilePath(project.id, 'references', path.basename(r.filename));
+    if (full && fs.existsSync(full)) refs.push({ role: 'custom', name: r.filename, path: full });
   }
   return refs;
 }
@@ -215,11 +225,20 @@ function buildApp() {
   const jobStore = createJobStore();
   const renderQueue = createRenderQueue({ resolveReferenceItems: resolveProjectReferenceItems });
   app.locals.renderQueue = renderQueue;
+  try {
+    cleanupStaleAssembleTempDirs();
+  } catch {
+    // ignore startup temp cleanup errors
+  }
 
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
   app.use('/references', express.static(BUNDLED_REFS_DIR, { dotfiles: 'deny' }));
-  app.use('/voice-previews', express.static(VOICE_PREVIEWS_DIR, { dotfiles: 'deny' }));
+  app.use('/voice-previews', (req, res, next) => {
+    const filePath = path.join(getVoicePreviewsDir(), path.basename(decodeURIComponent(String(req.path || ''))));
+    if (fs.existsSync(filePath)) return sendFileWithRange(req, res, filePath);
+    return next();
+  });
   app.use(express.static(PUBLIC_DIR, { dotfiles: 'deny' }));
 
   app.get('/api/health', (_req, res) => {
@@ -337,11 +356,13 @@ function buildApp() {
       const lang = normalizeLanguageCode(req.body?.language || requested.language || 'en');
       const voiceConfig = resolveVoiceForLanguage(requested.id, lang);
       const text = String(req.body?.text || '').trim() || getSampleTextForLanguage(lang);
+      const voicePreviewDir = getVoicePreviewsDir();
+      fs.mkdirSync(voicePreviewDir, { recursive: true });
       const result = await synthesizeSpeechToFile({
         text: text.slice(0, 300),
         voiceConfig,
         rate: 1.0,
-        cacheDir: VOICE_PREVIEWS_DIR,
+        cacheDir: voicePreviewDir,
         trimSilence: true,
       });
       res.json({
@@ -402,14 +423,147 @@ function buildApp() {
     }
   });
 
+  function hasRunningJobOfTypes(types) {
+    for (const job of jobStore.jobs.values()) {
+      if (job.status === 'running' && types.includes(job.type)) return true;
+    }
+    return false;
+  }
+
+  async function pickFolderNative(defaultPath) {
+    try {
+      const electronMod = await import('electron');
+      if (electronMod?.dialog?.showOpenDialog) {
+        const win = electronMod.BrowserWindow?.getFocusedWindow?.() || electronMod.BrowserWindow?.getAllWindows?.()?.[0];
+        const result = await electronMod.dialog.showOpenDialog(win || undefined, {
+          title: 'Chọn thư mục lưu Video & Ghép tạm (ưu tiên ổ D)',
+          defaultPath,
+          properties: ['openDirectory', 'createDirectory'],
+        });
+        if (result.canceled || !result.filePaths?.[0]) return null;
+        return result.filePaths[0];
+      }
+    } catch {
+      // fall through to Windows PowerShell dialog
+    }
+    if (process.platform === 'win32') {
+      const { spawnSync } = await import('node:child_process');
+      const safeDefault = String(defaultPath || '').replace(/'/g, "''");
+      const psScript = [
+        'Add-Type -AssemblyName System.Windows.Forms;',
+        '$d = New-Object System.Windows.Forms.FolderBrowserDialog;',
+        "$d.Description = 'Chon thu muc luu Video & Ghep tam (uu tien o D)';",
+        '$d.ShowNewFolderButton = $true;',
+        safeDefault ? `if (Test-Path '${safeDefault}') { $d.SelectedPath = '${safeDefault}' };` : '',
+        'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }',
+      ].filter(Boolean).join(' ');
+      const res = spawnSync('powershell.exe', ['-NoProfile', '-STA', '-Command', psScript], {
+        encoding: 'utf8',
+        windowsHide: false,
+        timeout: 120_000,
+      });
+      const picked = String(res.stdout || '').trim();
+      return picked || null;
+    }
+    return null;
+  }
+
+  // Storage management (prefer Drive D for heavy project media, exports, and FFmpeg temp)
+  app.get('/api/storage', (_req, res) => {
+    try {
+      res.json({ ok: true, storage: getStorageStatus() });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/storage', (req, res) => {
+    try {
+      if (renderQueue.hasActiveWork() || hasRunningJobOfTypes(['assemble', 'upscale_master', 'migrate_storage'])) {
+        return res.status(409).json({
+          ok: false,
+          error: 'Đang có tác vụ render/ghép/chuyển ổ đĩa chạy. Hãy dừng hoặc chờ hoàn tất trước khi đổi thư mục lưu trữ.',
+        });
+      }
+      const storage = setMediaStorageRoot(req.body?.mediaRoot);
+      res.json({ ok: true, storage });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/storage/pick-folder', async (_req, res) => {
+    try {
+      if (renderQueue.hasActiveWork() || hasRunningJobOfTypes(['assemble', 'upscale_master', 'migrate_storage'])) {
+        return res.status(409).json({
+          ok: false,
+          error: 'Đang có tác vụ render/ghép/chuyển ổ đĩa chạy. Hãy dừng hoặc chờ hoàn tất trước khi đổi thư mục lưu trữ.',
+        });
+      }
+      const picked = await pickFolderNative(getMediaStorageRoot());
+      if (!picked) {
+        return res.json({ ok: true, picked: false, storage: getStorageStatus() });
+      }
+      const storage = setMediaStorageRoot(picked);
+      res.json({ ok: true, picked: true, storage });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.post('/api/storage/migrate-legacy', (req, res) => {
+    try {
+      if (renderQueue.hasActiveWork() || hasRunningJobOfTypes(['assemble', 'upscale_master', 'migrate_storage'])) {
+        return res.status(409).json({
+          ok: false,
+          error: 'Đang có tác vụ render/ghép khác đang chạy. Hãy chờ hoàn tất trước khi chuyển dự án sang ổ D.',
+        });
+      }
+      const status = getStorageStatus();
+      if (!status.hasLegacyProjectsOnDifferentRoot) {
+        return res.json({ ok: true, alreadyMigrated: true, storage: status });
+      }
+      const job = jobStore.create({ projectId: req.body?.projectId || 'storage', type: 'migrate_storage', total: 100 });
+      jobStore.pushLog(job, `Đang bắt đầu chuyển ${status.legacyProjectCount} dự án cũ từ ổ C sang ${status.mediaRoot}...`);
+      res.status(202).json({ ok: true, job: jobStore.publicView(job) });
+      migrateLegacyProjectsToActiveRoot({
+        signal: job._controller.signal,
+        onProgress: ({ progress, message }) => {
+          jobStore.pushLog(job, message);
+          if (typeof progress === 'number') job.progress = progress;
+        },
+      })
+        .then((result) => {
+          job.status = 'done';
+          job.progress = 100;
+          job.result = result;
+          jobStore.pushLog(
+            job,
+            `Đã chuyển xong ${result.migratedProjects} dự án sang ${result.storage.mediaRoot} (giải phóng ${result.freedGb} GB ở ổ cũ)!`,
+          );
+        })
+        .catch((err) => {
+          job.status = err?.name === 'AbortError' ? 'cancelled' : 'failed';
+          job.error = err?.name === 'AbortError' ? null : err.message;
+          jobStore.pushLog(job, err?.name === 'AbortError' ? 'Đã dừng chuyển dự án.' : `Lỗi chuyển dữ liệu: ${err.message}`);
+        });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
   app.get('/api/projects/:id/files/:folder/:filename', (req, res) => {
     try {
       const folder = String(req.params.folder || '');
       if (!['images', 'videos', 'audio', 'exports', 'references'].includes(folder)) {
         return res.status(400).json({ error: 'Thư mục không hợp lệ.' });
       }
-      const p = getProjectPaths(req.params.id);
-      return sendFileWithRange(req, res, path.join(p[folder], path.basename(decodeURIComponent(String(req.params.filename || '')))), {
+      const resolvedPath = resolveProjectFilePath(
+        req.params.id,
+        folder,
+        path.basename(decodeURIComponent(String(req.params.filename || ''))),
+      );
+      return sendFileWithRange(req, res, resolvedPath, {
         download: req.query.download === '1',
       });
     } catch (err) {

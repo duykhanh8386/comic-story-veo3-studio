@@ -423,6 +423,22 @@
                 </label>
               </div>
 
+              <div class="stack" style="padding:10px 12px;border:1px solid rgba(255,255,255,0.1);border-radius:10px;background:rgba(255,255,255,0.03)">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                  <label for="storageRootInput" style="margin:0;font-weight:600">Ổ đĩa Ghép tạm &amp; Lưu Video Lớn (Ưu tiên ổ D)</label>
+                  <span id="storageFreeBadge" class="badge badge-free">Đang kiểm tra ổ đĩa...</span>
+                </div>
+                <div class="row-gap">
+                  <input id="storageRootInput" class="input" type="text" placeholder="D:\ComicStoryStudio_Data" />
+                  <button id="btnPickStorageFolder" class="btn btn-secondary btn-sm" type="button">📁 Chọn thư mục...</button>
+                  <button id="btnSaveStorageFolder" class="btn btn-ghost btn-sm" type="button">Lưu</button>
+                </div>
+                <button id="btnMigrateLegacyToD" class="btn btn-secondary btn-sm" type="button" hidden>
+                  🚚 Chuyển dự án cũ từ ổ C sang ổ D (giải phóng ổ C)
+                </button>
+                <p class="hint" style="margin:0">FFmpeg sẽ ghép tạm và xuất video MP4/MP3/SRT tại thư mục này (tránh lỗi đầy ổ C).</p>
+              </div>
+
               <button id="btnAssembleMaster" class="btn btn-primary btn-lg" type="button">
                 🎬 Ghép Thành 1 Video Lớn + Tự Tạo Giọng Đọc Thống Nhất Khớp Kịch Bản
               </button>

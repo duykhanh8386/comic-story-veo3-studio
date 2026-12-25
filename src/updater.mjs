@@ -243,7 +243,17 @@ export async function applyLatestUpdate() {
   const targetDir = process.env.COMIC_STUDIO_LIVE_APP_DIR
     ? path.resolve(process.env.COMIC_STUDIO_LIVE_APP_DIR)
     : APP_ROOT;
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'comic-studio-upd-'));
+  let tmpBase = os.tmpdir();
+  if (process.platform === 'win32' && fs.existsSync('D:\\')) {
+    try {
+      const dTmp = 'D:\\ComicStoryStudio_Data\\temp_updater';
+      fs.mkdirSync(dTmp, { recursive: true });
+      tmpBase = dTmp;
+    } catch {
+      // fall back to os.tmpdir()
+    }
+  }
+  const tmpRoot = fs.mkdtempSync(path.join(tmpBase, 'comic-studio-upd-'));
   const zipPath = path.join(tmpRoot, 'update.zip');
   const extractDir = path.join(tmpRoot, 'extracted');
 
